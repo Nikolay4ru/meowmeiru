@@ -27,7 +27,7 @@ return lib.page({
     s=m.section(form.NamedSection,'settings','meownetvpn',_('Автоматизация'));
     s.anonymous=true; s.addremove=false;
     o=s.option(form.Flag,'auto_best',_('Авто-выбор лучшего сервера'),
-      _('Каждые 15 минут выбирать самый быстрый сервер по последней проверке «Через сервер» (вкладка «Серверы»); без свежей проверки — по пингу до входа.'));
+      _('Раз в час замеряет реальную задержку через каждый сервер и переходит на другой, только если он быстрее хотя бы на 30% (и на 100 мс) две проверки подряд и проверен настоящим запросом. Если текущий сервер перестал пропускать трафик — переходит сразу. После ручного выбора сервера ждёт 3 часа.'));
     // Without sub_url the nightly `meownetvpn sub-refresh` exits on its very first
     // line — no error, no journal entry. The URL was written only by the
     // «Импортировать» button on the Servers page and there was nowhere at all to

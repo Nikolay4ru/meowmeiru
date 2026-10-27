@@ -383,6 +383,9 @@ if [ -z "$defpath" ] && [ "$(uci -q get $CONF.settings.failover)" != "0" ] && [ 
 	[ -n "$next" ] || next=$(echo $servers | awk '{print $1}')
 	uci set $CONF.settings.active_server="$next"; uci commit $CONF
 	echo $(( rot + 1 )) > "$ROT_STAMP"
+	# tell best-server this move was ours, not a person's: a hand-picked
+	# server pauses auto-best for hours, a failover must not
+	mkdir -p /tmp/meownetvpn; echo "$next" > /tmp/meownetvpn/failover.to
 	logger -t meownetvpn-wd "failover: $cur -> $next, restarting"
 else
 	logger -t meownetvpn-wd "default tunnel down twice — restarting meownetvpn"

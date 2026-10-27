@@ -30,6 +30,36 @@ srv_get() { uci -q get "$CONF.$1.$2"; }
 group_list() { uci show "$CONF" 2>/dev/null | sed -n "s/^$CONF\.\([^.=]*\)=group$/\1/p"; }
 grp_get() { uci -q get "$CONF.$1.$2"; }
 
+# srv_probe <section> [port]: one real request THROUGH a server (entry -> exit ->
+# internet), the faster of two tries in ms; prints nothing when none got through.
+# The active server is measured on its live tunnel, any other on a throw-away Xray.
+# A TCP handshake to the entry proves nothing here: most servers share an entry,
+# and a chain whose exit is dead answers the handshake just like a working one.
+srv_probe() {
+	local s="$1" tp="${2:-11972}" url cf="" port xp="" best="" r ms k try
+	url=$(uci -q get $CONF.settings.urltest_url); url=${url:-https://cp.cloudflare.com/generate_204}
+	if [ "$s" = "$(active_server)" ] && [ -n "$(pidof xray)" ]; then
+		port=$SOCKS_PORT
+	else
+		cf="$STATE_DIR/.probe.$tp.json"
+		/etc/init.d/meownetvpn xrayconf "$cf" "$tp" "$s" 2>/dev/null && [ -s "$cf" ] || return 1
+		GOMEMLIMIT=20MiB xray run -c "$cf" >/dev/null 2>&1 & xp=$!
+		# busybox sleep takes whole seconds only: the fraction fails, the fallback waits
+		k=0; while [ $k -lt 30 ] && ! netstat -ltn 2>/dev/null | grep -q "127.0.0.1:$tp "; do
+			sleep 0.1 2>/dev/null || sleep 1; k=$((k+1)); done
+		port=$tp
+	fi
+	for try in 1 2; do
+		r=$(curl -s -o /dev/null -m 6 -w '%{http_code} %{time_total}' --socks5-hostname "127.0.0.1:$port" "$url" 2>/dev/null)
+		case "${r%% *}" in 2*|3*)
+			ms=$(awk -v t="${r#* }" 'BEGIN{printf "%d", t*1000}')
+			if [ -z "$best" ] || [ "$ms" -lt "$best" ]; then best=$ms; fi ;;
+		esac
+	done
+	if [ -n "$xp" ]; then kill "$xp" 2>/dev/null; wait "$xp" 2>/dev/null; rm -f "$cf"; fi
+	[ -n "$best" ] && echo "$best"
+}
+
 # ── tunnel enumeration (mirrors init.d) ──
 tunnels() {
 	echo "0|default|"
@@ -503,11 +533,23 @@ case "$1" in
 		# looped: the watchdog rotates away from a server whose xray port is
 		# blocked, and 15 min later the lowest ICMP time drags the tunnel right
 		# back onto it — the bypass dead most of every quarter hour.
+		#
+		# Two callers: the «Выбрать лучший» button / CLI (switch now) and cron's
+		# auto-best (MN_AUTO=1), which has to be far more careful. On ICMP to the
+		# entry it moved one office six times in a day — most servers share an
+		# entry, so it ranked them by ping noise (67 -> 24 ms), restarted every
+		# tunnel each time, overrode a server picked by hand eight minutes later
+		# and once landed on a chain whose exit was dead.
 		WD_DIR=/tmp/meownetvpn.wd                # per-tunnel strike files (watchdog.sh)
 		SEEN="$STATE_DIR/best.active"          # active_server as WE last left it
 		BLACK="$STATE_DIR/best.blacklist"      # <section> <until-epoch>
+		HOLD="$STATE_DIR/best.hold"            # until-epoch: a person picked the server
+		CAND="$STATE_DIR/best.cand"            # "<section> <epoch>": auto-best's pending winner
+		FAILOVER_TO="$STATE_DIR/failover.to"   # written by watchdog.sh on its failover
 		HYST_MS=25                             # ICMP jitter here is ~3 ms
 		BLACK_TTL=3600
+		HOLD_TTL=10800                         # leave a hand-picked server alone for 3 h
+		AUTO=${MN_AUTO:-0}
 		now=$(date +%s)
 		[ -s "$STATE_DIR/ping.cache" ] || /usr/bin/meownetvpn pingall >/dev/null 2>&1
 		cur=$(active_server)
@@ -518,13 +560,28 @@ case "$1" in
 		# active_server moved and it was not us: the watchdog failed over off
 		# $prev because it stopped passing traffic (or the user picked another
 		# one). Either way that verdict beats a ping time — hold off $prev for an
-		# hour instead of undoing the decision on the next tick.
+		# hour instead of undoing the decision on the next tick. A person's pick
+		# also pauses auto-best: it used to be undone on the very next tick.
 		prev=""; [ -r "$SEEN" ] && read -r prev < "$SEEN"
 		if [ -n "$prev" ] && [ "$prev" != "$cur" ]; then
 			echo "$prev $((now + BLACK_TTL))" >> "$BLACK"
-			logger -t meownetvpn "best-server: $prev was left for $cur by someone else, ignoring it for ${BLACK_TTL}s"
+			fo=""; [ -r "$FAILOVER_TO" ] && read -r fo < "$FAILOVER_TO"; rm -f "$FAILOVER_TO"
+			if [ "$fo" = "$cur" ]; then
+				logger -t meownetvpn "best-server: watchdog moved $prev -> $cur, ignoring $prev for ${BLACK_TTL}s"
+			else
+				echo $(( now + HOLD_TTL )) > "$HOLD"; rm -f "$CAND"
+				logger -t meownetvpn "best-server: $(srv_get "$cur" label) picked by hand — auto-switching paused for $(( HOLD_TTL / 3600 )) h"
+			fi
 		fi
 		echo "$cur" > "$SEEN"
+		if [ "$AUTO" = 1 ]; then
+			hu=""; [ -r "$HOLD" ] && read -r hu < "$HOLD"
+			if [ -n "$hu" ] && [ "$now" -lt "$hu" ]; then
+				echo "сервер выбран вручную — авто-выбор ждёт ещё $(( (hu - now) / 60 )) мин"; exit 0
+			fi
+		else
+			rm -f "$HOLD" "$CAND"   # a person asked for the best one right now
+		fi
 		if [ -s "$BLACK" ]; then
 			awk -v n="$now" '$2+0 > n' "$BLACK" > "$BLACK.$$" 2>/dev/null
 			mv "$BLACK.$$" "$BLACK" 2>/dev/null || rm -f "$BLACK.$$"
@@ -538,52 +595,84 @@ case "$1" in
 		for s in $(server_list); do
 			[ "$(srv_get "$s" failover)" = "0" ] && skip="$skip $s"
 		done
-		# A finished `urltest` from the last 30 min wins over ICMP: most servers
-		# share one entry host, so ICMP ranks them by the noise of a single ping,
-		# while urltest timed a real request through each one. Its numbers
-		# jitter more (TLS + exit hop), hence the wider margin.
-		src="$STATE_DIR/ping.cache"; col=4; how="до входа"
+		# A finished `urltest` wins over ICMP: most servers share one entry host,
+		# so ICMP ranks them by the noise of a single ping, while urltest timed a
+		# real request through each one. auto-best refreshes it once an hour
+		# (a throw-away Xray per server) and never decides on ICMP at all.
 		uts=$(sed -n '1s/^#ts=\([0-9]*\)|state=done.*/\1/p' "$STATE_DIR/urltest.cache" 2>/dev/null)
-		if [ -n "$uts" ] && [ $(( now - uts )) -lt 1800 ]; then
+		if [ "$AUTO" = 1 ] && { [ -z "$uts" ] || [ $(( now - uts )) -ge 3600 ]; }; then
+			/usr/bin/meownetvpn urltest run >/dev/null 2>&1
+			uts=$(sed -n '1s/^#ts=\([0-9]*\)|state=done.*/\1/p' "$STATE_DIR/urltest.cache" 2>/dev/null)
+		fi
+		src="$STATE_DIR/ping.cache"; col=4; how="до входа"
+		if [ -n "$uts" ] && [ $(( now - uts )) -lt 3600 ]; then
 			src="$STATE_DIR/urltest.cache"; col=3; how="через сервер"; HYST_MS=50
+		elif [ "$AUTO" = 1 ]; then
+			echo "нет свежей проверки через серверы — не переключаемся"; exit 0
 		fi
 		best=$(awk -F'|' -v bl="$skip " -v c="$col" \
 			'$1 !~ /^#/ && $c ~ /^[0-9]+$/ && index(bl, " " $1 " ") == 0 {print $c"|"$1}' \
 			"$src" 2>/dev/null | sort -n | head -1)
 		bs=$(echo "$best" | cut -d'|' -f2); bms=$(echo "$best" | cut -d'|' -f1)
 		[ -n "$bs" ] || { echo "no live server"; exit 1; }
-		if [ "$bs" = "$cur" ]; then echo "already best: $(srv_get "$bs" label) (${bms}ms $how)"; exit 0; fi
+		if [ "$bs" = "$cur" ]; then rm -f "$CAND"; echo "already best: $(srv_get "$bs" label) (${bms}ms $how)"; exit 0; fi
 		# hysteresis: three live servers sit within 3 ms of each other, and every
-		# reshuffle of that noise used to cost a restart
+		# reshuffle of that noise used to cost a restart. auto-best wants a real
+		# win, not 50 ms of TLS jitter: 30% faster and at least 100 ms.
+		win_ok() { # cur_ms best_ms
+			if [ "$AUTO" = 1 ]; then
+				[ $(( $1 - $2 )) -ge 100 ] && [ $(( ($1 - $2) * 100 )) -ge $(( $1 * 30 )) ]
+			else
+				[ $(( $1 - $2 )) -ge "$HYST_MS" ]
+			fi
+		}
 		curms=$(awk -F'|' -v s="$cur" -v c="$col" '$1==s && $c ~ /^[0-9]+$/{print $c; exit}' "$src" 2>/dev/null)
-		if [ -n "$curms" ] && [ $(( curms - bms )) -lt "$HYST_MS" ]; then
-			echo "оставляем $(srv_get "$cur" label) (${curms}ms): выигрыш $(( curms - bms ))ms меньше порога ${HYST_MS}ms"
+		if [ -n "$curms" ] && ! win_ok "$curms" "$bms"; then
+			rm -f "$CAND"
+			echo "оставляем $(srv_get "$cur" label) (${curms}ms): выигрыш $(( curms - bms ))ms слишком мал"
 			exit 0
 		fi
-		# ICMP says the host is up, not that xray is reachable — a host that
-		# pings while its port is blackholed is exactly the DPI failure mode this
-		# module exists for. Require a completed TCP handshake to the xray port
-		# first: the port never speaks HTTP, so curl always ends in a timeout and
-		# only %{time_connect} tells "blocked" (0.000000) from "alive".
-		ba=$(srv_get "$bs" address); bp=$(srv_get "$bs" port); bt=$(srv_get "$bs" transport)
-		if [ "$bt" != UDP ] && [ -n "$ba" ] && [ -n "$bp" ]; then
-			tc=$(curl -s -o /dev/null -w '%{time_connect}' --connect-timeout 4 --max-time 5 "http://$ba:$bp/" 2>/dev/null)
-			if [ -z "$(printf '%s' "$tc" | tr -d '0.')" ]; then
-				echo "пропускаем $(srv_get "$bs" label) (${bms}ms): порт $ba:$bp не отвечает на TCP"
-				exit 1
+		# Measure both NOW with a real request: the table can be an hour old, and
+		# a candidate whose exit is dead must never get the whole bypass.
+		pms=$(srv_probe "$bs")
+		if [ -z "$pms" ]; then
+			echo "$bs $((now + BLACK_TTL))" >> "$BLACK"; rm -f "$CAND"
+			logger -t meownetvpn "best-server: $(srv_get "$bs" label) passes no traffic, ignoring it for ${BLACK_TTL}s"
+			echo "пропускаем $(srv_get "$bs" label): запрос через него не проходит"; exit 1
+		fi
+		cms=$(srv_probe "$cur")
+		if [ -n "$cms" ]; then
+			# the fresh numbers decide, for the button too: it once moved an office
+			# onto a balancer measured at 549 ms over a 287 ms server, on the
+			# strength of a table entry from an hour before
+			if ! win_ok "$cms" "$pms"; then
+				rm -f "$CAND"; echo "оставляем $(srv_get "$cur" label): сейчас ${cms}ms против ${pms}ms"; exit 0
+			fi
+			# one lucky sample is not a reason to restart every tunnel: auto-best
+			# wants the same winner from the next run as well (15 min later)
+			if [ "$AUTO" = 1 ]; then
+				cs=""; ct=0; [ -r "$CAND" ] && read -r cs ct < "$CAND"
+				if [ "$cs" != "$bs" ] || [ $(( now - ${ct:-0} )) -gt 2400 ]; then
+					echo "$bs $now" > "$CAND"
+					logger -t meownetvpn "best-server: candidate $(srv_get "$bs" label) (${cms} -> ${pms} ms) — confirming on the next check"
+					echo "кандидат $(srv_get "$bs" label) (${cms} -> ${pms} ms), подтвердим на следующей проверке"; exit 0
+				fi
 			fi
 		fi
+		# here: a person asked, or the win held twice, or the current server passes
+		# no traffic at all (then there is nothing to wait for)
+		rm -f "$CAND"
 		uci set $CONF.settings.active_server="$bs"; uci commit $CONF
 		echo "$bs" > "$SEEN"
-		echo "switched: $(srv_get "$bs" label) (${bms}ms $how)"
+		echo "switched: $(srv_get "$bs" label) (${pms}ms $how)"
 		# every switch restarts all tunnels: leave a trace in the event log
-		logger -t meownetvpn "best-server: $(srv_get "$cur" label) -> $(srv_get "$bs" label) (${curms:-?} -> ${bms} ms, $how)"
+		logger -t meownetvpn "best-server: $(srv_get "$cur" label) -> $(srv_get "$bs" label) (${cms:-нет ответа} -> ${pms} ms, $how)"
 		/etc/init.d/meownetvpn restart >/dev/null 2>&1
 		;;
 	auto-best)
 		[ "$(uci -q get $CONF.settings.auto_best)" = "1" ] || exit 0
 		/usr/bin/meownetvpn pingall >/dev/null 2>&1
-		/usr/bin/meownetvpn best-server >/dev/null 2>&1
+		MN_AUTO=1 /usr/bin/meownetvpn best-server >/dev/null 2>&1
 		;;
 	sub-refresh)
 		[ "$(uci -q get $CONF.settings.sub_auto)" = "1" ] || exit 0
