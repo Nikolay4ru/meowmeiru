@@ -6,6 +6,11 @@
 START=90
 STOP=10
 USE_PROCD=1
+# `meownetvpn urltest` measures every server through a throw-away Xray built by the
+# SAME writer as the live tunnel, so a server that tests fine is configured exactly
+# as it will run — a second copy of the writer in the CLI would drift from this one.
+EXTRA_COMMANDS="xrayconf"
+EXTRA_HELP="	xrayconf <file> <socks_port> <server>	write a one-server Xray config (used by 'meownetvpn urltest')"
 
 CONF="meownetvpn"
 NFT_TABLE="inet meownetvpn"
@@ -177,6 +182,11 @@ write_xray_conf_f() {  # file socks server_section
 	echo '}'
 	} > "$f"
 	chmod 600 "$f" 2>/dev/null
+}
+
+xrayconf() {  # file socks_port server_section
+	[ -n "$3" ] && [ -n "$(srv_get "$3" address)" ] || { echo "usage: xrayconf <file> <socks_port> <server>" >&2; return 1; }
+	write_xray_conf_f "$1" "$2" "$3"
 }
 
 write_hev_conf_f() {  # hev_file up_file tun addr socks mark table
@@ -541,6 +551,15 @@ bring_up_tunnel() {
 }
 
 start_service() {
+	# Protect credentials even when the service is disabled or this is a mesh node.
+	chmod 600 /etc/config/meownetvpn 2>/dev/null
+	# A self-update started from LuCI by a release before 3.3.0 copies our files
+	# with rpcd's umask 077 — 0600, which uhttpd answers with 403 — and then
+	# restarts this service, i.e. runs THIS (new) script: repair them here.
+	chmod 644 /www/luci-static/resources/meownetvpn/*.js /www/luci-static/resources/view/meownetvpn/*.js \
+		/usr/share/luci/menu.d/luci-app-meownetvpn.json /usr/share/rpcd/acl.d/luci-app-meownetvpn.json \
+		/etc/meownetvpn/VERSION 2>/dev/null
+	chmod 755 /usr/bin/meownetvpn /etc/meownetvpn/*.sh 2>/dev/null
 	[ "$(uci_get enabled)" = "1" ] || { log "disabled in config"; return 0; }
 	# mesh role awareness (meownetvpn fleet): a NODE routes its internet through the
 	# main router's tunnel over the batman mesh, so it must NOT run its own
@@ -549,7 +568,6 @@ start_service() {
 		log "meownetvpn role=node — skipping tunnel (main router provides the bypass)"
 		return 0
 	fi
-	chmod 600 /etc/config/meownetvpn 2>/dev/null
 	local line idx kind g devs=""
 	# Refuse to run without a ruleset: the tunnels would come up, syslog and LuCI
 	# would report healthy, and every packet would still leave through the WAN

@@ -1,0 +1,25 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the compatible release signature verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes signify-openbsd
+      - name: Check shell and JavaScript syntax, then run regression tests
+        run: tests/run.sh

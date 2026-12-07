@@ -27,14 +27,14 @@ return lib.page({
     s=m.section(form.NamedSection,'settings','meownetvpn',_('Автоматизация'));
     s.anonymous=true; s.addremove=false;
     o=s.option(form.Flag,'auto_best',_('Авто-выбор лучшего сервера'),
-      _('Каждые 15 минут измерять пинг и переключаться на самый быстрый сервер.'));
+      _('Раз в час замеряет реальную задержку через каждый сервер и переходит на другой, только если он быстрее хотя бы на 30% (и на 100 мс) две проверки подряд и проверен настоящим запросом. Если текущий сервер перестал пропускать трафик — переходит сразу. После ручного выбора сервера ждёт 3 часа.'));
     // Without sub_url the nightly `meownetvpn sub-refresh` exits on its very first
     // line — no error, no journal entry. The URL was written only by the
     // «Импортировать» button on the Servers page and there was nowhere at all to
     // see it, so the switch below sat ON doing nothing and no one could tell.
     o=s.option(form.Value,'sub_url',_('Ссылка на подписку'),
-      _('Формат clash. Обычно заполняется кнопкой «Импортировать» на вкладке «Серверы»; без неё авто-обновление невозможно.'));
-    o.optional=true; o.placeholder='https://…/sub/…?format=clash';
+      _('Clash YAML или список vless:// (в том числе base64). Обычно заполняется кнопкой «Импортировать» на вкладке «Серверы».'));
+    o.optional=true; o.placeholder='https://…/sub/…';
     o=s.option(form.Flag,'sub_auto',_('Авто-обновление подписки'),
       _('Раз в сутки заново скачивать сохранённую подписку — подтягивает новые серверы и сменившиеся IP.'));
     // only offer the switch once there is something to refresh; retain keeps an
@@ -64,7 +64,7 @@ return lib.page({
       var out=E('div',{'class':'mk-out'});
       self._verEl=E('b',{},'…'); self._upd=E('span',{style:'margin-left:8px'},'');
 
-      var versionSection=E('div',{'class':'cbi-section'},[
+      var versionSection=E('div',{'class':'cbi-section mk-panel'},[
         E('h3',{},_('Версия и обновление')),
         E('div',{'class':'mk-act',style:'align-items:center'},[
           E('span',{},[_('meownetvpn '), self._verEl]),
@@ -80,21 +80,31 @@ return lib.page({
               };
               if(p.status==='update-available') say('mk-warn',_('доступно: ')+(p.latest||''));
               else if(p.status==='up-to-date') say('mk-up',_('актуальная версия'));
-              else say('mk-down',_('GitHub недоступен'));
+              else if(p.status==='ahead') say('mk-up',_('установлена версия новее, чем на GitHub: ')+(p.latest||''));
+              else say('mk-down',_('Релиз недоступен или не прошёл проверку подписи'));
               return null;
             });
           }),
           self.mkBtn('updinst','cbi-button-positive',_('Обновить сейчас'), function(){
-            self._upd.innerHTML=' '+_('обновляю через туннель…');
-            return self.exec(['self-update']).then(function(t){ setTimeout(function(){ location.reload(); }, 2500); return t; });
-          }, out),
+            // the button installs whatever main holds: say so when that is not newer
+            self._upd.innerHTML=' '+_('проверяю версию…');
+            return self.exec(['update-check']).then(function(t){
+              var p=self.parse(t), q;
+              if(p.status==='update-available') q=_('Обновить до %s? В конце VPN перезапустится на несколько секунд.').format(p.latest);
+              else if(p.status==='up-to-date') q=_('Уже стоит последняя версия (%s). Переустановить? VPN перезапустится на несколько секунд.').format(p.latest);
+              else if(p.status==='ahead'){ self._upd.innerHTML=' '+_('Установлена версия новее стабильной — понижение отключено'); return null; }
+              else { self._upd.innerHTML=' '+_('Релиз недоступен или не прошёл проверку подписи'); return null; }
+              if(!confirm(q)){ self._upd.innerHTML=''; return null; }
+              return self.run(['self-update','start',p.latest]).then(function(){ return self.pollSelfUpdate(self._upd, out); });
+            });
+          }),
           self._upd
         ]),
         out
       ]);
 
       self.exec(['version']).then(function(v){ self._verEl.textContent='v'+((v||'').trim()||'?'); });
-      return E('div',{},[ E('style',{},self.CSS), formNode, versionSection ]);
+      return E('div',{'class':'mk-page'},[ E('style',{},self.CSS), self.brandBar(_('настройки')), formNode, versionSection ]);
     });
   }
 });

@@ -11,8 +11,7 @@
 set -e
 REPO="${MEOWNETVPN_REPO:-https://raw.githubusercontent.com/Nikolay4ru/meowmeiru/main}"
 MIRROR="${MEOWNETVPN_MIRROR:-}"          # optional fallback base (e.g. https://router.koleso.app/meownetvpn)
-XRAY_MIRROR="${XRAY_MIRROR:-https://meownet.app/updates/xray}"
-HEV_VER="${HEV_VER:-2.7.5}"
+XRAY_MIRROR="${XRAY_MIRROR:-$REPO/bin}"
 
 say() { echo "[meownetvpn] $1"; }
 err() { echo "[meownetvpn] ERROR: $1" >&2; exit 1; }
@@ -23,8 +22,73 @@ err() { echo "[meownetvpn] ERROR: $1" >&2; exit 1; }
 # fallback for the window before deps are in and for a curl that will not run.
 dl() { curl -fsSL --max-time 180 -o "$2" "$1" 2>/dev/null || wget -qO "$2" "$1"; }
 
+# The signing key is intentionally embedded: UCI, mirrors and environment
+# variables may change transport URLs, but never the release trust root.
+mn_release_key() {
+	cat <<'EOF'
+untrusted comment: meownetvpn release signing 2026
+RWRW+diQXX480SeQ4RIK+GseCDuSLFyBJ/AkFvSMLGBrXsDKVvvmmMc+
+EOF
+}
+mn_manifest_version() { sed -n '1s/^version \([0-9][0-9.]*\)$/\1/p' "$1/manifest"; }
+mn_manifest_hash() { awk -v p="$1" 'NR>1 && $2==p {print $1}' "$2/manifest"; }
+mn_manifest_verify() {
+	local d="$1"
+	command -v usign >/dev/null 2>&1 || { echo "usign is required" >&2; return 1; }
+	command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum is required" >&2; return 1; }
+	mn_release_key > "$d/public.key"
+	[ -s "$d/manifest" ] && [ -s "$d/manifest.sig" ] || return 1
+	usign -V -q -m "$d/manifest" -x "$d/manifest.sig" -p "$d/public.key" || { echo "release signature verification failed" >&2; return 1; }
+	awk '
+		NR==1 { if (NF!=2 || $1!="version" || $2 !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit 1; next }
+		NF!=2 || length($1)!=64 || $1 !~ /^[0-9a-f]+$/ { exit 1 }
+		$2 ~ /^\// || index($2,"..") { exit 1 }
+		seen[$2]++ { exit 1 }
+		{ count++ }
+		END { if (!count) exit 1 }
+	' "$d/manifest" || { echo "invalid release manifest" >&2; return 1; }
+	[ -n "$(mn_manifest_version "$d")" ] || return 1
+}
+mn_download_manifest() {
+	local d="$1"
+	dl "$REPO/release/manifest" "$d/manifest" && dl "$REPO/release/manifest.sig" "$d/manifest.sig" || return 1
+	mn_manifest_verify "$d"
+}
+mn_verify_payload() {
+	local d="$1" path="$2" file="$3" want got
+	want=$(mn_manifest_hash "$path" "$d")
+	[ -n "$want" ] && [ -s "$file" ] || { echo "no signed payload: $path" >&2; return 1; }
+	got=$(sha256sum "$file" | awk '{print $1}')
+	[ "$got" = "$want" ] || { echo "payload hash mismatch: $path" >&2; return 1; }
+}
+mn_lock_update() {
+	command -v flock >/dev/null 2>&1 || { echo "flock is required" >&2; return 1; }
+	exec 9>/tmp/meownetvpn.update.lock
+	flock -n 9
+}
+mn_stage_payload() { # repo-path destination
+	local p="$1" dst="$2" src="$MN_STAGE/payload"
+	rm -f "$src"
+	if dl "$REPO/$p" "$src" 2>/dev/null && [ -s "$src" ]; then :;
+	elif [ -n "$MIRROR" ]; then dl "$MIRROR/$p" "$src" || return 1; fi
+	mn_verify_payload "$MN_STAGE" "$p" "$src" || return 1
+	cp "$src" "$dst"
+}
+
 [ -f /etc/openwrt_release ] || err "not an OpenWrt system"
 command -v uci >/dev/null || err "uci not found"
+mn_lock_update || err "another install/update is already running"
+MN_STAGE=$(mktemp -d /tmp/meownetvpn-install.XXXXXX) || err "cannot create staging directory"
+trap 'rm -rf "$MN_STAGE"' EXIT INT TERM
+mn_download_manifest "$MN_STAGE" || err "release manifest is unavailable or failed verification"
+MN_RELEASE_VERSION=$(mn_manifest_version "$MN_STAGE")
+MN_INSTALLED_VERSION=0.0.0
+[ -r /etc/meownetvpn/VERSION ] && read -r MN_INSTALLED_VERSION < /etc/meownetvpn/VERSION
+ver_newer() { awk -v a="$1" -v b="$2" 'BEGIN{ n=split(a,x,"."); m=split(b,y,".");
+	for(i=1;i<=(n>m?n:m);i++){ if(x[i]+0>y[i]+0) exit 0; if(x[i]+0<y[i]+0) exit 1 } exit 1 }'; }
+if ver_newer "$MN_INSTALLED_VERSION" "$MN_RELEASE_VERSION" && [ "${MN_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+	err "refusing signed downgrade $MN_INSTALLED_VERSION -> $MN_RELEASE_VERSION (set MN_ALLOW_DOWNGRADE=1 to authorize)"
+fi
 
 # ── arch detection (OpenWrt → release asset arch) ──
 ARCH="$(uname -m)"
@@ -36,7 +100,8 @@ case "$ARCH" in
 	mipsel) MARCH=mipsle;   HARCH=mips32el ;;
 	*) err "unsupported arch: $ARCH (add it to install.sh)" ;;
 esac
-say "arch: $ARCH → xray/$MARCH, hev/$HARCH"
+[ "$MARCH" = arm64 ] || err "this signed release currently provides reviewed binaries for arm64 only"
+say "arch: $ARCH → signed xray/$MARCH and hev/$HARCH"
 
 # ── migration: mierukop → meownetvpn ─────────────────────────────────────────
 # The project was renamed and eight routers were already running the old name.
@@ -192,34 +257,14 @@ command -v ip >/dev/null && ip rule list >/dev/null 2>&1 || \
 	say "WARNING: 'ip rule' unavailable — ensure ip-full (iproute2) is installed, busybox ip won't work"
 
 # ── binaries: xray + hev-socks5-tunnel ──
-# Pinned sha256 for the DEFAULT versions (supply-chain check). Only the arches we
-# have verified are listed; others fall back to a warning instead of a hard fail.
-# Refresh these when bumping HEV_VER. Xray comes from the mirror as a UPX-packed
-# build and is verified by RUNNING it instead — see below.
-sha_for() { # sha_for <name> <arch>
-	[ "$HEV_VER" = "2.7.5" ] && case "$1:$2" in
-		hev-socks5-tunnel:arm64) echo 311677bc9ed408fad8a9688d58580d4c125d4a0b8d5dd8d3b1a1e60e7e8733a8; return;; esac
-}
-verify_sha() { # verify_sha <file> <name> <arch>
-	local want got; want=$(sha_for "$2" "$3")
-	[ -n "$want" ] || { say "no pinned checksum for $2/$3 — skipping verify"; return 0; }
-	command -v sha256sum >/dev/null || { say "sha256sum unavailable — skipping verify"; return 0; }
-	got=$(sha256sum "$1" 2>/dev/null | awk '{print $1}')
-	[ "$got" = "$want" ] && { say "$2 checksum OK"; return 0; }
-	rm -f "$1"; err "checksum MISMATCH for $2 (got ${got:-none}) — refusing to install a tampered binary"
-}
-get_bin() { # get_bin <name> <primary-url> <dest> <arch>
-	local name="$1" url="$2" dest="$3" arch="$4"
+# Every binary is covered by the signed release manifest. Verification is
+# mandatory and happens before chmod or execution; unsupported arches fail closed.
+get_bin() { # get_bin <name> <repo-path> <dest>
+	local name="$1" path="$2" dest="$3"
 	if [ -x "$dest" ]; then say "$name already present"; return 0; fi
 	say "fetching $name…"
-	if dl "$url" "$dest" 2>/dev/null && [ -s "$dest" ]; then
-		verify_sha "$dest" "$name" "$arch"; chmod +x "$dest"; return 0
-	fi
-	# mirror fallback
-	if [ -n "$MIRROR" ] && dl "$MIRROR/bin/$name" "$dest" 2>/dev/null && [ -s "$dest" ]; then
-		verify_sha "$dest" "$name" "$arch"; chmod +x "$dest"; return 0
-	fi
-	err "could not fetch $name (set MEOWNETVPN_MIRROR to a reachable host that serves /bin/$name)"
+	mn_stage_payload "$path" "$dest" || err "could not authenticate $name"
+	chmod +x "$dest"
 }
 
 # Xray, not the upstream release. Upstream ships a 32.6 MB binary and overlay on
@@ -231,6 +276,7 @@ get_bin() { # get_bin <name> <primary-url> <dest> <arch>
 if ! command -v xray >/dev/null; then
 	say "fetching xray ($XRAY_MIRROR/xray-$MARCH)…"
 	if dl "$XRAY_MIRROR/xray-$MARCH" /tmp/xray.dl 2>/dev/null && [ -s /tmp/xray.dl ]; then
+		mn_verify_payload "$MN_STAGE" "bin/xray-$MARCH" /tmp/xray.dl || { rm -f /tmp/xray.dl; err "xray failed signed-manifest verification"; }
 		chmod +x /tmp/xray.dl
 		case "$(/tmp/xray.dl version 2>&1 | head -1)" in
 			Xray*) mv /tmp/xray.dl /usr/bin/xray; chmod +x /usr/bin/xray; say "xray installed" ;;
@@ -241,21 +287,18 @@ if ! command -v xray >/dev/null; then
 		err "could not fetch xray from $XRAY_MIRROR (set XRAY_MIRROR to a host serving xray-$MARCH)"
 	fi
 fi
-get_bin hev-socks5-tunnel \
-	"https://github.com/heiher/hev-socks5-tunnel/releases/download/${HEV_VER}/hev-socks5-tunnel-linux-${HARCH}" \
-	/usr/bin/hev-socks5-tunnel "$HARCH"
+get_bin hev-socks5-tunnel "bin/hev-socks5-tunnel-linux-$HARCH" /usr/bin/hev-socks5-tunnel
 
 # ── package files ──
 say "installing meownetvpn files…"
 fetch_file() { # fetch_file <repo-path> <dest> <mode>
 	local p="$1" d="$2" m="$3"
 	mkdir -p "$(dirname "$d")"
-	if dl "$REPO/files/$p" "$d" 2>/dev/null && [ -s "$d" ]; then :;
-	elif [ -n "$MIRROR" ]; then dl "$MIRROR/files/$p" "$d"; fi
+	mn_stage_payload "files/$p" "$d" || err "could not authenticate files/$p"
 	[ -n "$m" ] && chmod "$m" "$d"
 }
 # keep existing config on upgrade
-[ -f /etc/config/meownetvpn ] || fetch_file etc/config/meownetvpn /etc/config/meownetvpn 644
+[ -f /etc/config/meownetvpn ] || fetch_file etc/config/meownetvpn /etc/config/meownetvpn 600
 fetch_file etc/init.d/meownetvpn         /etc/init.d/meownetvpn          755
 fetch_file etc/meownetvpn/update-lists.sh /etc/meownetvpn/update-lists.sh 755
 fetch_file etc/meownetvpn/watchdog.sh    /etc/meownetvpn/watchdog.sh     755
@@ -264,8 +307,7 @@ fetch_file usr/bin/meownetvpn            /usr/bin/meownetvpn             755
 # LuCI app (multi-page): shared lib + per-tab views + menu + acl
 fetch_repo() { # fetch_repo <repo-path> <dest> <mode>
 	local p="$1" d="$2" m="$3"; mkdir -p "$(dirname "$d")"
-	if dl "$REPO/$p" "$d" 2>/dev/null && [ -s "$d" ]; then :;
-	elif [ -n "$MIRROR" ]; then dl "$MIRROR/$p" "$d"; fi
+	mn_stage_payload "$p" "$d" || err "could not authenticate $p"
 	[ -n "$m" ] && chmod "$m" "$d"
 }
 LV=/www/luci-static/resources
@@ -277,7 +319,7 @@ rm -f "$LV/view/meownetvpn/main.js"   # legacy single-page view (replaced by tab
 fetch_repo luci/root/usr/share/luci/menu.d/luci-app-meownetvpn.json   /usr/share/luci/menu.d/luci-app-meownetvpn.json   644
 fetch_repo luci/root/usr/share/rpcd/acl.d/luci-app-meownetvpn.json    /usr/share/rpcd/acl.d/luci-app-meownetvpn.json    644
 # module version file (used by update-check / self-update)
-dl "$REPO/VERSION" /etc/meownetvpn/VERSION 2>/dev/null || echo "1.1.0" > /etc/meownetvpn/VERSION
+fetch_repo VERSION /etc/meownetvpn/VERSION 644
 mkdir -p /etc/meownetvpn/lists
 # local community lists (no upstream at itdoginfo) ship with the module
 for l in phasmophobia.domain phasmophobia.subnet; do
