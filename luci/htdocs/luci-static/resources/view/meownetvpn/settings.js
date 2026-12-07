@@ -81,7 +81,7 @@ return lib.page({
               if(p.status==='update-available') say('mk-warn',_('доступно: ')+(p.latest||''));
               else if(p.status==='up-to-date') say('mk-up',_('актуальная версия'));
               else if(p.status==='ahead') say('mk-up',_('установлена версия новее, чем на GitHub: ')+(p.latest||''));
-              else say('mk-down',_('GitHub недоступен'));
+              else say('mk-down',_('Релиз недоступен или не прошёл проверку подписи'));
               return null;
             });
           }),
@@ -92,10 +92,10 @@ return lib.page({
               var p=self.parse(t), q;
               if(p.status==='update-available') q=_('Обновить до %s? В конце VPN перезапустится на несколько секунд.').format(p.latest);
               else if(p.status==='up-to-date') q=_('Уже стоит последняя версия (%s). Переустановить? VPN перезапустится на несколько секунд.').format(p.latest);
-              else if(p.status==='ahead') q=_('На GitHub версия %s — СТАРЕЕ установленной. Всё равно поставить её?').format(p.latest);
-              else { self._upd.innerHTML=' '+_('GitHub недоступен'); return null; }
+              else if(p.status==='ahead'){ self._upd.innerHTML=' '+_('Установлена версия новее стабильной — понижение отключено'); return null; }
+              else { self._upd.innerHTML=' '+_('Релиз недоступен или не прошёл проверку подписи'); return null; }
               if(!confirm(q)){ self._upd.innerHTML=''; return null; }
-              return self.run(['self-update','start']).then(function(){ return self.pollSelfUpdate(self._upd, out); });
+              return self.run(['self-update','start',p.latest]).then(function(){ return self.pollSelfUpdate(self._upd, out); });
             });
           }),
           self._upd

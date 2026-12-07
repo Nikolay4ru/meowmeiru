@@ -14,7 +14,59 @@ REPO_RAW="${MEOWNETVPN_REPO:-https://raw.githubusercontent.com/Nikolay4ru/meowme
 # fetch a repo file: try via the tunnel first (raw.githubusercontent is DPI-blocked
 # in RU), then direct as a fallback.
 repo_dl() { curl -fs --proxy "$PROXY" --max-time 60 -o "$2" "$REPO_RAW/$1" 2>/dev/null || curl -fs --max-time 60 -o "$2" "$REPO_RAW/$1" 2>/dev/null; }
+# Keep update-check below rpcd's 30 s limit: two files × (6 s tunnel + 6 s direct).
+repo_dl_short() { curl -fs --proxy "$PROXY" --max-time 6 -o "$2" "$REPO_RAW/$1" 2>/dev/null || curl -fs --max-time 6 -o "$2" "$REPO_RAW/$1" 2>/dev/null; }
 repo_cat() { curl -fs --proxy "$PROXY" --max-time 15 "$REPO_RAW/$1" 2>/dev/null || curl -fs --max-time 15 "$REPO_RAW/$1" 2>/dev/null; }
+
+# Release authentication. Mirrors and mutable branches are transport only: the
+# version and every payload hash must be covered by this offline usign key.
+mn_release_key() {
+	cat <<'EOF'
+untrusted comment: meownetvpn release signing 2026
+RWRW+diQXX480SeQ4RIK+GseCDuSLFyBJ/AkFvSMLGBrXsDKVvvmmMc+
+EOF
+}
+mn_manifest_version() { sed -n '1s/^version \([0-9][0-9.]*\)$/\1/p' "$1/manifest"; }
+mn_manifest_hash() { awk -v p="$1" 'NR>1 && $2==p {print $1}' "$2/manifest"; }
+mn_manifest_verify() {
+	local d="$1"
+	command -v usign >/dev/null 2>&1 || { echo "usign is required" >&2; return 1; }
+	command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum is required" >&2; return 1; }
+	mn_release_key > "$d/public.key"
+	[ -s "$d/manifest" ] && [ -s "$d/manifest.sig" ] || return 1
+	usign -V -q -m "$d/manifest" -x "$d/manifest.sig" -p "$d/public.key" || { echo "release signature verification failed" >&2; return 1; }
+	awk '
+		NR==1 { if (NF!=2 || $1!="version" || $2 !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit 1; next }
+		NF!=2 || length($1)!=64 || $1 !~ /^[0-9a-f]+$/ { exit 1 }
+		$2 ~ /^\// || index($2,"..") { exit 1 }
+		seen[$2]++ { exit 1 }
+		{ count++ }
+		END { if (!count) exit 1 }
+	' "$d/manifest" || { echo "invalid release manifest" >&2; return 1; }
+	[ -n "$(mn_manifest_version "$d")" ] || return 1
+}
+mn_download_manifest() {
+	local d="$1"
+	repo_dl_short release/manifest "$d/manifest" && repo_dl_short release/manifest.sig "$d/manifest.sig" || return 1
+	mn_manifest_verify "$d"
+}
+mn_verify_payload() {
+	local d="$1" path="$2" file="$3" want got
+	want=$(mn_manifest_hash "$path" "$d")
+	[ -n "$want" ] && [ -s "$file" ] || { echo "no signed payload: $path" >&2; return 1; }
+	got=$(sha256sum "$file" | awk '{print $1}')
+	[ "$got" = "$want" ] || { echo "payload hash mismatch: $path" >&2; return 1; }
+}
+mn_lock_update() {
+	command -v flock >/dev/null 2>&1 || { echo "flock is required" >&2; return 1; }
+	exec 9>/tmp/meownetvpn.update.lock
+	flock -n 9
+}
+mn_install_file() {
+	local src="$1" dst="$2" mode="$3" tmp
+	tmp="${dst}.new.$$"
+	cp "$src" "$tmp" && chmod "$mode" "$tmp" && mv "$tmp" "$dst"
+}
 # ver_newer A B: true when version A is strictly newer than B (x.y.z, numeric)
 ver_newer() { awk -v a="$1" -v b="$2" 'BEGIN{ n=split(a,x,"."); m=split(b,y,".");
 	for(i=1;i<=(n>m?n:m);i++){ if(x[i]+0>y[i]+0) exit 0; if(x[i]+0<y[i]+0) exit 1 } exit 1 }'; }
@@ -30,24 +82,38 @@ srv_get() { uci -q get "$CONF.$1.$2"; }
 group_list() { uci show "$CONF" 2>/dev/null | sed -n "s/^$CONF\.\([^.=]*\)=group$/\1/p"; }
 grp_get() { uci -q get "$CONF.$1.$2"; }
 
+mn_free_port() {
+	local p="$1"
+	while netstat -ltn 2>/dev/null | grep -q "127.0.0.1:$p "; do
+		p=$((p+1)); [ "$p" -lt 61000 ] || return 1
+	done
+	echo "$p"
+}
+
 # srv_probe <section> [port]: one real request THROUGH a server (entry -> exit ->
 # internet), the faster of two tries in ms; prints nothing when none got through.
 # The active server is measured on its live tunnel, any other on a throw-away Xray.
 # A TCP handshake to the entry proves nothing here: most servers share an entry,
 # and a chain whose exit is dead answers the handshake just like a working one.
 srv_probe() {
-	local s="$1" tp="${2:-11972}" url cf="" port xp="" best="" r ms k try
+	local s="$1" tp="${2:-$((20000+($$%20000)))}" url cf="" port xp="" best="" r ms k try
+	tp=$(mn_free_port "$tp") || return 1
 	url=$(uci -q get $CONF.settings.urltest_url); url=${url:-https://cp.cloudflare.com/generate_204}
 	if [ "$s" = "$(active_server)" ] && [ -n "$(pidof xray)" ]; then
 		port=$SOCKS_PORT
 	else
-		cf="$STATE_DIR/.probe.$tp.json"
+		cf="$STATE_DIR/.probe.$tp.$$.json"
 		/etc/init.d/meownetvpn xrayconf "$cf" "$tp" "$s" 2>/dev/null && [ -s "$cf" ] || return 1
 		GOMEMLIMIT=20MiB xray run -c "$cf" >/dev/null 2>&1 & xp=$!
 		# busybox sleep takes whole seconds only: the fraction fails, the fallback waits
 		k=0; while [ $k -lt 30 ] && ! netstat -ltn 2>/dev/null | grep -q "127.0.0.1:$tp "; do
+			kill -0 "$xp" 2>/dev/null || break
 			sleep 0.1 2>/dev/null || sleep 1; k=$((k+1)); done
-		port=$tp
+		if kill -0 "$xp" 2>/dev/null && netstat -ltn 2>/dev/null | grep -q "127.0.0.1:$tp "; then
+			port=$tp
+		else
+			wait "$xp" 2>/dev/null; rm -f "$cf"; return 1
+		fi
 	fi
 	for try in 1 2; do
 		r=$(curl -s -o /dev/null -m 6 -w '%{http_code} %{time_total}' --socks5-hostname "127.0.0.1:$port" "$url" 2>/dev/null)
@@ -279,7 +345,7 @@ case "$1" in
 		# token, so pasting this bundle into a support chat handed over every
 		# server, login and password that the other two names go to the trouble
 		# of hiding — under a header promising the secrets are gone.
-		uci show $CONF 2>/dev/null | sed -E "s/\.(password|username|sub_url)=.*/.\1='***'/"
+		uci show $CONF 2>/dev/null | sed -E "s/\.(password|username|sub_url|uuid|report_token)=.*/.\1='***'/"
 		echo; echo "=== события ==="; /usr/bin/meownetvpn events 60
 		;;
 	route-add|route-direct|route-del)
@@ -479,16 +545,21 @@ case "$1" in
 		ut_publish() { { echo "#ts=$ts|state=$1|done=$n|total=$total"; cat "$body"; } > "$UT.new.$$" && mv "$UT.new.$$" "$UT"; }
 		ut_publish running
 		# one throw-away Xray at a time: two would cost ~80 MB on a 256 MB router
-		tport=11969; cf="$STATE_DIR/.urltest.xray.json"
+		tport=$((20000+($$%20000))); cf="$STATE_DIR/.urltest.xray.$$.json"
 		for s in $list; do
 			lbl=$(srv_get "$s" label); port=""; xp=""; note=""; best=""
 			if [ "$s" = "$act" ] && [ -n "$(pidof xray)" ]; then
 				port=$SOCKS_PORT; note=active        # the live tunnel, as users get it
-			elif /etc/init.d/meownetvpn xrayconf "$cf" "$tport" "$s" 2>/dev/null && [ -s "$cf" ]; then
+			elif tport=$(mn_free_port "$tport") && /etc/init.d/meownetvpn xrayconf "$cf" "$tport" "$s" 2>/dev/null && [ -s "$cf" ]; then
 				GOMEMLIMIT=20MiB xray run -c "$cf" >/dev/null 2>&1 & xp=$!
 				k=0; while [ $k -lt 30 ] && ! netstat -ltn 2>/dev/null | grep -q "127.0.0.1:$tport "; do
+					kill -0 "$xp" 2>/dev/null || break
 					sleep 0.1 2>/dev/null || sleep 1; k=$((k+1)); done
-				port=$tport
+				if kill -0 "$xp" 2>/dev/null && netstat -ltn 2>/dev/null | grep -q "127.0.0.1:$tport "; then
+					port=$tport
+				else
+					wait "$xp" 2>/dev/null; xp=""; note="no listener"
+				fi
 			else
 				note="no config"
 			fi
@@ -526,6 +597,9 @@ case "$1" in
 		  "$leases" /proc/net/nf_conntrack 2>/dev/null | sort -t'|' -k4 -rn
 		;;
 	best-server)
+		command -v flock >/dev/null 2>&1 || { echo "flock is required"; exit 1; }
+		exec 8>/tmp/meownetvpn.best.lock
+		flock -n 8 || { echo "best-server is already running"; exit 0; }
 		# Switching costs a full service restart: every TCP session on every
 		# tunnel dies, fw4 is reloaded per tunnel and dnsmasq is restarted. So a
 		# switch has to be worth it, and it must not fight the watchdog, which
@@ -615,7 +689,22 @@ case "$1" in
 			"$src" 2>/dev/null | sort -n | head -1)
 		bs=$(echo "$best" | cut -d'|' -f2); bms=$(echo "$best" | cut -d'|' -f1)
 		[ -n "$bs" ] || { echo "no live server"; exit 1; }
-		if [ "$bs" = "$cur" ]; then rm -f "$CAND"; echo "already best: $(srv_get "$bs" label) (${bms}ms $how)"; exit 0; fi
+		# A cached win is not proof that the active server still passes traffic.
+		# Probe it BEFORE either early return below; otherwise a dead server that
+		# used to be fastest can keep the bypass down until the hourly urltest.
+		cms=$(srv_probe "$cur")
+		if [ -z "$cms" ]; then
+			echo "$cur $((now + BLACK_TTL))" >> "$BLACK"
+			logger -t meownetvpn "best-server: active $(srv_get "$cur" label) passes no traffic, excluding it for ${BLACK_TTL}s"
+			skip="$skip $cur"
+			best=$(awk -F'|' -v bl="$skip " -v c="$col" \
+				'$1 !~ /^#/ && $c ~ /^[0-9]+$/ && index(bl, " " $1 " ") == 0 {print $c"|"$1}' \
+				"$src" 2>/dev/null | sort -n | head -1)
+			bs=$(echo "$best" | cut -d'|' -f2); bms=$(echo "$best" | cut -d'|' -f1)
+			[ -n "$bs" ] || { echo "no live server after excluding the failed active one"; exit 1; }
+		elif [ "$bs" = "$cur" ]; then
+			rm -f "$CAND"; echo "already best: $(srv_get "$bs" label) (${bms}ms $how)"; exit 0
+		fi
 		# hysteresis: three live servers sit within 3 ms of each other, and every
 		# reshuffle of that noise used to cost a restart. auto-best wants a real
 		# win, not 50 ms of TLS jitter: 30% faster and at least 100 ms.
@@ -627,7 +716,7 @@ case "$1" in
 			fi
 		}
 		curms=$(awk -F'|' -v s="$cur" -v c="$col" '$1==s && $c ~ /^[0-9]+$/{print $c; exit}' "$src" 2>/dev/null)
-		if [ -n "$curms" ] && ! win_ok "$curms" "$bms"; then
+		if [ -n "$cms" ] && [ -n "$curms" ] && ! win_ok "$curms" "$bms"; then
 			rm -f "$CAND"
 			echo "оставляем $(srv_get "$cur" label) (${curms}ms): выигрыш $(( curms - bms ))ms слишком мал"
 			exit 0
@@ -640,7 +729,6 @@ case "$1" in
 			logger -t meownetvpn "best-server: $(srv_get "$bs" label) passes no traffic, ignoring it for ${BLACK_TTL}s"
 			echo "пропускаем $(srv_get "$bs" label): запрос через него не проходит"; exit 1
 		fi
-		cms=$(srv_probe "$cur")
 		if [ -n "$cms" ]; then
 			# the fresh numbers decide, for the button too: it once moved an office
 			# onto a balancer measured at 549 ms over a 287 ms server, on the
@@ -728,10 +816,15 @@ case "$1" in
 	ping-history) [ -f "$STATE_DIR/ping.csv" ] && cat "$STATE_DIR/ping.csv" || true ;;
 	version) echo "$VERSION" ;;
 	update-check)
-		remote=$(repo_cat VERSION | tr -d ' \r\n\t')
+		d=$(mktemp -d /tmp/meownetvpn-check.XXXXXX) || { echo "current: $VERSION"; echo "latest: unknown"; echo "status: unavailable"; exit 0; }
+		if ! mn_download_manifest "$d"; then
+			rm -rf "$d"
+			echo "current: $VERSION"; echo "latest: unknown"; echo "status: unverified"; exit 0
+		fi
+		remote=$(mn_manifest_version "$d"); rm -rf "$d"
 		echo "current: $VERSION"
 		echo "latest: ${remote:-unknown}"
-		if [ -z "$remote" ]; then echo "status: cannot reach github (tunnel down?)"
+		if [ -z "$remote" ]; then echo "status: unverified"
 		elif ver_newer "$remote" "$VERSION"; then echo "status: update-available"
 		elif [ "$remote" = "$VERSION" ]; then echo "status: up-to-date"
 		else echo "status: ahead"; fi
@@ -742,24 +835,35 @@ case "$1" in
 		# through the tunnel, then a restart): the page reported an error for an
 		# update that had gone through, and rpcd may kill it half-way through the
 		# copies. The log lives outside $STATE_DIR so the restart cannot touch it.
-		SU=/tmp/meownetvpn-selfupdate.log; SUPID=/tmp/meownetvpn-selfupdate.pid
+		SU=/tmp/meownetvpn-selfupdate.log; SUPID=/tmp/meownetvpn-selfupdate.pid; expected="$3"
 		case "$2" in
 			status) cat "$SU" 2>/dev/null || true; exit 0 ;;
 			start)
 				if [ -f "$SUPID" ] && kill -0 "$(cat "$SUPID" 2>/dev/null)" 2>/dev/null; then echo "already running"; exit 0; fi
 				: > "$SU"
-				( trap '' HUP; exec "$0" self-update run ) </dev/null >>"$SU" 2>&1 &
+				( trap '' HUP; exec "$0" self-update run "$expected" ) </dev/null >>"$SU" 2>&1 &
 				echo "started"; exit 0 ;;
 		esac
+		mn_lock_update || { echo "another install/update is already running"; exit 0; }
+		d=""
+		su_end() { echo "status: $1"; rm -f "$SUPID"; [ -z "$d" ] || rm -rf "$d"; }
 		echo $$ > "$SUPID"
-		su_end() { echo "status: $1"; rm -f "$SUPID"; }
 		# rpcd hands its children umask 077: every file below came out 0600 and
 		# uhttpd answers 403 for anything that is not world-readable — the whole
 		# panel broke on the first update made from LuCI. Set it, then chmod anyway.
 		umask 022
 		echo "step: download"
 		echo "fetching latest meownetvpn from github (via tunnel)…"
-		d=/tmp/mnup; rm -rf "$d"; mkdir -p "$d"; ok=1; i=0
+		d=$(mktemp -d /tmp/mnup.XXXXXX) || { su_end failed; exit 1; }
+		ok=1; i=0
+		mn_download_manifest "$d" || { echo "release manifest failed verification"; su_end failed; exit 1; }
+		remote=$(mn_manifest_version "$d")
+		if [ -n "$expected" ] && [ "$remote" != "$expected" ]; then
+			echo "release changed from confirmed $expected to $remote — confirmation required"; su_end failed; exit 1
+		fi
+		if ver_newer "$VERSION" "$remote"; then
+			echo "refusing downgrade $VERSION -> $remote"; su_end failed; exit 1
+		fi
 		# (file repo-path : local)
 		for pair in \
 			"files/etc/init.d/meownetvpn:initd" \
@@ -780,6 +884,7 @@ case "$1" in
 			"VERSION:ver"; do
 			i=$((i+1)); echo "  [$i/16] ${pair%%:*}"
 			repo_dl "${pair%%:*}" "$d/${pair##*:}" && [ -s "$d/${pair##*:}" ] || { echo "  download failed: ${pair%%:*}"; ok=0; }
+			mn_verify_payload "$d" "${pair%%:*}" "$d/${pair##*:}" || { echo "  authentication failed: ${pair%%:*}"; ok=0; }
 		done
 		echo "step: check"
 		# Sanity: shell scripts must parse and the LuCI files must look like ours.
@@ -800,17 +905,25 @@ case "$1" in
 		esac
 		[ "$ok" = 1 ] || { echo "обновление отменено (см. причину выше) — осталась версия $VERSION"; rm -rf "$d"; su_end failed; exit 1; }
 		echo "step: install"
-		cp "$d/initd" /etc/init.d/meownetvpn; cp "$d/ul" /etc/meownetvpn/update-lists.sh
-		cp "$d/wd" /etc/meownetvpn/watchdog.sh; cp "$d/cli" /usr/bin/meownetvpn
-		mkdir -p /etc/meownetvpn/lists; cp "$d/excl" /etc/meownetvpn/lists/exclude.lst
-		cp "$d/l_phasmo_d" /etc/meownetvpn/lists/phasmophobia.domain.lst; cp "$d/l_phasmo_s" /etc/meownetvpn/lists/phasmophobia.subnet.lst
+		ok=1
+		mn_install_file "$d/initd" /etc/init.d/meownetvpn 755 || ok=0
+		mn_install_file "$d/ul" /etc/meownetvpn/update-lists.sh 755 || ok=0
+		mn_install_file "$d/wd" /etc/meownetvpn/watchdog.sh 755 || ok=0
+		mn_install_file "$d/cli" /usr/bin/meownetvpn 755 || ok=0
+		mkdir -p /etc/meownetvpn/lists
+		mn_install_file "$d/excl" /etc/meownetvpn/lists/exclude.lst 644 || ok=0
+		mn_install_file "$d/l_phasmo_d" /etc/meownetvpn/lists/phasmophobia.domain.lst 644 || ok=0
+		mn_install_file "$d/l_phasmo_s" /etc/meownetvpn/lists/phasmophobia.subnet.lst 644 || ok=0
 		mkdir -p /www/luci-static/resources/meownetvpn /www/luci-static/resources/view/meownetvpn
-		cp "$d/lib" /www/luci-static/resources/meownetvpn/lib.js
-		for v in overview servers routing diagnostics settings; do cp "$d/v_$v" "/www/luci-static/resources/view/meownetvpn/$v.js"; done
+		mn_install_file "$d/lib" /www/luci-static/resources/meownetvpn/lib.js 644 || ok=0
+		for v in overview servers routing diagnostics settings; do mn_install_file "$d/v_$v" "/www/luci-static/resources/view/meownetvpn/$v.js" 644 || ok=0; done
 		rm -f /www/luci-static/resources/view/meownetvpn/main.js
-		cp "$d/menu" /usr/share/luci/menu.d/luci-app-meownetvpn.json
-		cp "$d/acl" /usr/share/rpcd/acl.d/luci-app-meownetvpn.json
-		mkdir -p /etc/meownetvpn; cp "$d/ver" "$VER_FILE"
+		mn_install_file "$d/menu" /usr/share/luci/menu.d/luci-app-meownetvpn.json 644 || ok=0
+		mn_install_file "$d/acl" /usr/share/rpcd/acl.d/luci-app-meownetvpn.json 644 || ok=0
+		mkdir -p /etc/meownetvpn
+		# VERSION is the commit marker and is published only after every other file.
+		[ "$ok" = 1 ] || { echo "installation failed; VERSION left unchanged; no restart"; su_end failed; exit 1; }
+		mn_install_file "$d/ver" "$VER_FILE" 644 || { echo "VERSION installation failed"; su_end failed; exit 1; }
 		chmod 755 /etc/init.d/meownetvpn /usr/bin/meownetvpn /etc/meownetvpn/*.sh
 		chmod 644 /www/luci-static/resources/meownetvpn/lib.js /www/luci-static/resources/view/meownetvpn/*.js \
 			/usr/share/luci/menu.d/luci-app-meownetvpn.json /usr/share/rpcd/acl.d/luci-app-meownetvpn.json \
@@ -818,7 +931,7 @@ case "$1" in
 		sed -i "s/^Version: .*/Version: $(cat "$VER_FILE")/" /usr/lib/opkg/info/meownetvpn.control 2>/dev/null
 		rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null; /etc/init.d/rpcd reload >/dev/null 2>&1
 		echo "step: restart"
-		/etc/init.d/meownetvpn restart >/dev/null 2>&1
+		/etc/init.d/meownetvpn restart >/dev/null 2>&1 || { echo "installed files, but service restart failed"; su_end failed; exit 1; }
 		rm -rf "$d"
 		echo "updated to $(cat "$VER_FILE")"
 		su_end done
@@ -826,12 +939,12 @@ case "$1" in
 	update-auto)
 		# cron: self-update only if enabled AND a newer version exists
 		[ "$(uci -q get $CONF.settings.auto_update)" = "1" ] || exit 0
-		remote=$(repo_cat VERSION | tr -d ' \r\n\t')
-		# strictly newer only: a router running a release that is not in main yet
-		# (a test branch) used to be "updated" back to the older main every night
-		[ -n "$remote" ] && ver_newer "$remote" "$VERSION" || exit 0
+		check=$(/usr/bin/meownetvpn update-check)
+		remote=$(printf '%s\n' "$check" | sed -n 's/^latest: //p')
+		status=$(printf '%s\n' "$check" | sed -n 's/^status: //p')
+		[ "$status" = "update-available" ] || exit 0
 		logger -t meownetvpn "auto-update $VERSION -> $remote"
-		/usr/bin/meownetvpn self-update >/dev/null 2>&1
+		/usr/bin/meownetvpn self-update run "$remote" >/dev/null 2>&1
 		;;
 	speedtest)
 		# Cloudflare's speed endpoint refuses xray/datacenter IPs (returns 0) — use
@@ -1290,8 +1403,18 @@ case "$1" in
 		# back to the upstream zip would "succeed" at filling the flash and brick the
 		# overlay, so there is deliberately no such fallback: a missing mirror is an
 		# error you can act on, a full flash is not.
+		mn_lock_update || { echo "another install/update is already running"; exit 0; }
+		dx=$(mktemp -d /tmp/meownetvpn-xray.XXXXXX) || exit 1
+		tmpb="$dx/xray.dl"
+		trap 'rm -rf "$dx"' EXIT INT TERM
+		mn_download_manifest "$dx" || { echo "release manifest failed verification"; exit 1; }
+		iv=0.0.0; [ -r "$VER_FILE" ] && read -r iv < "$VER_FILE"
+		rv=$(mn_manifest_version "$dx")
+		if ver_newer "$iv" "$rv" && [ "${MN_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+			echo "refusing signed downgrade $iv -> $rv (set MN_ALLOW_DOWNGRADE=1 to authorize)"; exit 1
+		fi
 		base=$(uci -q get $CONF.settings.xray_mirror)
-		[ -n "$base" ] || base="https://meownet.app/updates/xray"
+		[ -n "$base" ] || base="$REPO_RAW/bin"
 		arch=$(uname -m)
 		case "$arch" in
 			aarch64|arm64) a=arm64 ;;
@@ -1301,12 +1424,13 @@ case "$1" in
 			mipsel|mipsle) a=mipsle ;;
 			*) echo "unsupported architecture: $arch"; exit 1 ;;
 		esac
+		[ -n "$(mn_manifest_hash "bin/xray-$a" "$dx")" ] || { echo "no signed Xray for $a"; exit 1; }
 		url="$base/xray-$a"
 		echo "fetching $url"
-		tmpb=/tmp/xray.dl; rm -f "$tmpb"
 		curl -fs --proxy "$PROXY" --max-time 300 -o "$tmpb" "$url" 2>/dev/null || \
-		curl -fs --max-time 300 -o "$tmpb" "$url" 2>/dev/null || { echo "download failed"; rm -f "$tmpb"; exit 1; }
-		[ -s "$tmpb" ] || { echo "downloaded file is empty"; rm -f "$tmpb"; exit 1; }
+		curl -fs --max-time 300 -o "$tmpb" "$url" 2>/dev/null || { echo "download failed"; exit 1; }
+		[ -s "$tmpb" ] || { echo "downloaded file is empty"; exit 1; }
+		mn_verify_payload "$dx" "bin/xray-$a" "$tmpb" || exit 1
 		chmod +x "$tmpb"
 		# Verify it RUNS before it is allowed near /usr/bin: a UPX-packed binary can
 		# unpack fine on one kernel and fault on another, and an xray that faults is a
