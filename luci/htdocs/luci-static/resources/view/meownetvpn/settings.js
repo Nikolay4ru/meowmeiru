@@ -1,6 +1,7 @@
 'use strict';
 'require view';
 'require form';
+'require uci';
 'require meownetvpn.lib as lib';
 
 return lib.page({
@@ -24,10 +25,21 @@ return lib.page({
     o=s.option(form.Flag,'dns_hijack',_('Принудительный DNS роутера'),
       _('Перенаправлять DNS клиентов на роутер, чтобы доменная маршрутизация работала для всех устройств.'));
 
+    o=s.option(form.ListValue,'server_mode',_('Смена сервера'),
+      _('Когда модуль может сам перейти на другой сервер. При переходе меняется внешний IP, и игра разрывает сессию.')+'<br>'+
+      _('«Не менять» — остаётся на выбранном сервере всегда; если он упал, VPN ждёт его возвращения. Подходит для игр.')+'<br>'+
+      _('«Только если не работает» — переходит, когда сервер несколько проверок подряд не пропускает трафик, и только на сервер, который ответил.')+'<br>'+
+      _('«Искать быстрее» — раз в час замеряет задержку и переходит на сервер быстрее хотя бы на 30% (и на 100 мс) две проверки подряд. Во время игры или звонка ради скорости не переходит. После ручного выбора ждёт 3 часа.')+'<br>'+
+      _('Серверы «Автоматически» и «Резервный канал» выбирают страну на стороне сервиса, и IP может смениться при любой настройке. Для игр выберите сервер с конкретной страной.'));
+    o.value('fixed',_('Не менять'));
+    o.value('stable',_('Только если не работает'));
+    o.value('fast',_('Искать быстрее'));
+    o.rmempty=false;
+    // routers without the option yet show what their old switches add up to
+    o.load=function(){ return self.serverMode(); };
+
     s=m.section(form.NamedSection,'settings','meownetvpn',_('Автоматизация'));
     s.anonymous=true; s.addremove=false;
-    o=s.option(form.Flag,'auto_best',_('Авто-выбор лучшего сервера'),
-      _('Раз в час замеряет реальную задержку через каждый сервер и переходит на другой, только если он быстрее хотя бы на 30% (и на 100 мс) две проверки подряд и проверен настоящим запросом. Если текущий сервер перестал пропускать трафик — переходит сразу. После ручного выбора сервера ждёт 3 часа.'));
     // Without sub_url the nightly `meownetvpn sub-refresh` exits on its very first
     // line — no error, no journal entry. The URL was written only by the
     // «Импортировать» button on the Servers page and there was nowhere at all to
@@ -103,8 +115,9 @@ return lib.page({
         out
       ]);
 
-      self.exec(['version']).then(function(v){ self._verEl.textContent='v'+((v||'').trim()||'?'); });
-      return E('div',{'class':'mk-page'},[ E('style',{},self.CSS), self.brandBar(_('настройки')), formNode, versionSection ]);
+      var page=E('div',{'class':'mk-page'},[ E('style',{},self.CSS), self.brandBar(_('настройки')), formNode, versionSection ]);
+      self.refreshStatus().then(function(s){ self._verEl.textContent='v'+((s&&s.version)||'?'); });
+      return page;
     });
   }
 });

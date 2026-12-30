@@ -23,6 +23,8 @@ DNSMASQ_CONF="$(dnsmasq_confdir)/meownetvpn-domains.conf"
 # The $$ suffix additionally keeps two concurrent runs off each other's files.
 DNSMASQ_TMP="/tmp/meownetvpn/domains.conf.$$"
 NFT_BATCH="/tmp/meownetvpn/nft.batch.$$"
+# Checksum of the static addresses last loaded; init.d removes it with the sets.
+APPLIED_SUM="/tmp/meownetvpn/applied.sum"
 DL_FAIL="/tmp/meownetvpn/dl.failed.$$"
 REPO="https://raw.githubusercontent.com/itdoginfo/allow-domains/main"
 SOCKS_PORT="$(uci -q get $CONF.settings.socks_port || echo 1180)"
@@ -250,10 +252,10 @@ lock_release() {
 	lock_held=""
 }
 
-apply_all() {
+apply_all() {  # $1 = full: rebuild the sets even when nothing changed
 	mkdir -p "$CACHE" /tmp/meownetvpn
 	lock_acquire || return 0
-	local line idx kind g setname names total=0 B="$NFT_BATCH" net dns i dpid dpid0
+	local line idx kind g setname names total=0 B="$NFT_BATCH" net dns i dpid dpid0 sum soft=0 have_dns=0
 	# leftover from the versions that staged inside the conf-dir: dnsmasq parses
 	# it as config, and init.d's rm glob (meownetvpn*.conf) cannot match it
 	rm -f "$DNSMASQ_CONF.new"
@@ -275,26 +277,11 @@ apply_all() {
 	for net in $(uci -q get $CONF.user.exclude_subnet); do echo "$net"; done \
 		| emit_add_batch meownetvpn_direct >> "$B"
 	for dns in $ROUTED_DNS; do echo "$dns/32"; done | emit_add_batch "$NFT_SET" >> "$B"
-	if ! nft -f "$B" 2>/dev/null; then
-		log "atomic set load failed: $(nft -c -f "$B" 2>&1 | head -1) — adding per-element"
-		# Deliberately NO flush here. The fallback used to flush and then fork one
-		# `nft add element` per CIDR — ~10 s with every set empty, i.e. ~10 s of
-		# routed traffic leaving over the WAN. Keeping a stale subnet until the
-		# next successful transaction is the far smaller evil.
-		for line in $(tunnels); do
-			idx=${line%%|*}; kind=$(echo "$line"|cut -d'|' -f2); g=$(echo "$line"|cut -d'|' -f3)
-			setname=$(t_set "$idx" "$kind" "$g"); names=$(t_lists "$kind" "$g")
-			collect_tunnel_subnets "$names" "$kind" "$g" | valid_v4 | sort -u | \
-				while read -r net; do add_to "$setname" "$net"; done
-		done
-		for net in $(uci -q get $CONF.user.exclude_subnet); do add_to meownetvpn_direct "$net"; done
-		for dns in $ROUTED_DNS; do add_to "$NFT_SET" "$dns/32"; done
-	fi
 	# domain drop-in (all tunnels) — restart dnsmasq ONLY if content changed:
 	# a restart drops the whole LAN's DNS cache, and watchdog/self-heal re-applies
 	# with identical content most of the time
-	dns_restarted=0
 	if dnsmasq_full; then
+		have_dns=1
 		mkdir -p "$(dirname "$DNSMASQ_CONF")"; : > "$DNSMASQ_TMP"
 		# AAAA is poison for policy routing: the nft sets are ipv4_addr, so an
 		# IPv6 answer can never be marked and the client leaves the tunnel (and
@@ -318,6 +305,40 @@ apply_all() {
 		for d in $(uci -q get $CONF.user.exclude_domain); do
 			echo "server=/$d/$ROUTED_DNS"; echo "nftset=/$d/4#inet#meownetvpn#meownetvpn_direct"
 		done >> "$DNSMASQ_TMP"
+	fi
+	# Light apply: the same static addresses as last time and no domain rule taken
+	# away, so nothing has to LEAVE the sets. Then only add. A flush also drops every
+	# address dnsmasq has learned from the domains, and until each name is resolved
+	# again its new connections go out past the tunnel: a site or a game lobby stops
+	# working "by itself". `download` (nightly) still rebuilds from scratch, or
+	# addresses that CDNs have long reassigned would pile up for ever.
+	sum=$(md5sum < "$B")
+	if [ "$1" != full ] && [ "$have_dns" = 1 ] && [ -s "$DNSMASQ_CONF" ] && [ -s "$DNSMASQ_TMP" ] \
+	   && [ "$sum" = "$(cat "$APPLIED_SUM" 2>/dev/null)" ] \
+	   && [ -z "$(awk 'NR==FNR { new[$0]; next } !($0 in new) { print; exit }' "$DNSMASQ_TMP" "$DNSMASQ_CONF")" ]; then
+		soft=1
+		sed -i '/^flush set /d' "$B"
+	fi
+	rm -f "$APPLIED_SUM"
+	if nft -f "$B" 2>/dev/null; then
+		echo "$sum" > "$APPLIED_SUM"
+	else
+		log "atomic set load failed: $(nft -c -f "$B" 2>&1 | head -1) — adding per-element"
+		# Deliberately NO flush here. The fallback used to flush and then fork one
+		# `nft add element` per CIDR — ~10 s with every set empty, i.e. ~10 s of
+		# routed traffic leaving over the WAN. Keeping a stale subnet until the
+		# next successful transaction is the far smaller evil.
+		for line in $(tunnels); do
+			idx=${line%%|*}; kind=$(echo "$line"|cut -d'|' -f2); g=$(echo "$line"|cut -d'|' -f3)
+			setname=$(t_set "$idx" "$kind" "$g"); names=$(t_lists "$kind" "$g")
+			collect_tunnel_subnets "$names" "$kind" "$g" | valid_v4 | sort -u | \
+				while read -r net; do add_to "$setname" "$net"; done
+		done
+		for net in $(uci -q get $CONF.user.exclude_subnet); do add_to meownetvpn_direct "$net"; done
+		for dns in $ROUTED_DNS; do add_to "$NFT_SET" "$dns/32"; done
+	fi
+	dns_restarted=0
+	if [ "$have_dns" = 1 ]; then
 		total=$(grep -c '^nftset=' "$DNSMASQ_TMP" 2>/dev/null)
 		if cmp -s "$DNSMASQ_TMP" "$DNSMASQ_CONF" 2>/dev/null; then
 			rm -f "$DNSMASQ_TMP"
@@ -366,7 +387,8 @@ apply_all() {
 	# Those are the only route into the tunnel for blocked sites behind a CDN
 	# (Cloudflare megablocks are excluded on purpose), and a cached answer does
 	# not re-arm the nftset — so flush the cache and let them be relearned.
-	[ "$dns_restarted" = 1 ] || kill -HUP $(cat /var/run/dnsmasq/*.pid 2>/dev/null) 2>/dev/null || true
+	# A light apply dropped nothing, so there is nothing to relearn.
+	[ "$dns_restarted" = 1 ] || [ "$soft" = 1 ] || kill -HUP $(cat /var/run/dnsmasq/*.pid 2>/dev/null) 2>/dev/null || true
 	log "apply done: $total subnets in default set"
 	rm -f "$B"
 	lock_release
@@ -411,7 +433,7 @@ case "${1:-apply}" in
 			date +%s > "$CACHE/.last-download" 2>/dev/null
 		fi
 		config_foreach download_custom list_source
-		apply_all ;;
+		apply_all full ;;
 	apply)     apply_all ;;
 	available) available_lists ;;
 	*) echo "usage: $0 [download|apply|available]"; exit 1 ;;

@@ -82,6 +82,33 @@ srv_get() { uci -q get "$CONF.$1.$2"; }
 group_list() { uci show "$CONF" 2>/dev/null | sed -n "s/^$CONF\.\([^.=]*\)=group$/\1/p"; }
 grp_get() { uci -q get "$CONF.$1.$2"; }
 
+# How the server may change without a person asking (same rule in the watchdog and
+# init.d, see watchdog.sh): stable | fixed | fast.
+server_mode() {
+	local m; m=$(uci -q get $CONF.settings.server_mode)
+	case "$m" in stable|fixed|fast) echo "$m"; return ;; esac
+	if [ "$(uci -q get $CONF.settings.auto_best)" = "1" ]; then echo fast
+	elif [ "$(uci -q get $CONF.settings.failover)" = "0" ]; then echo fixed
+	else echo stable; fi
+}
+
+# Is a game or a call going on through the default tunnel right now? Both hold a
+# two-way UDP flow that nothing else in the tunnel looks like: QUIC is rejected
+# there, DNS and NTP are left out by port. Mark 4162 = 0x1042, the default tunnel.
+busy_udp() {
+	awk '$3 == "udp" && /\[ASSURED\]/ && / mark=4162( |$)/ {
+		for (i = 4; i <= NF; i++) if ($i ~ /^dport=/) { p = substr($i, 7); break }
+		if (p != 53 && p != 123 && p != 443) { f = 1; exit }
+	} END { exit !f }' /proc/net/nf_conntrack 2>/dev/null
+}
+
+# Run slow checks side by side and print their output in the order they were
+# started. One after another, a few dead tunnels outlasted rpcd's 30 s limit and
+# the page got nothing at all.
+par_begin() { PAR_D="$STATE_DIR/.par.$$"; rm -rf "$PAR_D"; mkdir -p "$PAR_D"; PAR_N=100; }
+par_run()   { PAR_N=$((PAR_N+1)); "$@" > "$PAR_D/$PAR_N" 2>/dev/null & }
+par_end()   { wait; cat "$PAR_D"/* 2>/dev/null; rm -rf "$PAR_D"; }
+
 mn_free_port() {
 	local p="$1"
 	while netstat -ltn 2>/dev/null | grep -q "127.0.0.1:$p "; do
@@ -141,12 +168,40 @@ t_mark()  { printf '0x%x' $(( 0x1042 + $1 )); }
 t_set()   { [ "$2" = default ] && echo "$NFT_SET" || echo "meownetvpn_$(printf '%s' "$3" | tr -c 'a-zA-Z0-9_' '_')"; }
 dnsmasq_dropin() { ls /tmp/dnsmasq.d/meownetvpn-domains.conf /tmp/dnsmasq.*.d/meownetvpn-domains.conf 2>/dev/null | head -1; }
 
+ui_status() {
+	# combined dashboard poll for LuCI: status + traffic rates in ONE fork —
+	# avoids the init.d-running shell (rc.common+procd source) and a full
+	# nft set dump every 5s tick
+	rx=0; tx=0
+	[ -r /sys/class/net/$TUN/statistics/rx_bytes ] && read rx < /sys/class/net/$TUN/statistics/rx_bytes
+	[ -r /sys/class/net/$TUN/statistics/tx_bytes ] && read tx < /sys/class/net/$TUN/statistics/tx_bytes
+	now=$(date +%s); pf="$STATE_DIR/stats.prev"; pt=0; prx=0; ptx=0
+	[ -f "$pf" ] && read pt prx ptx < "$pf"
+	echo "$now $rx $tx" > "$pf"
+	dt=$((now-pt)); [ "$dt" -lt 1 ] && dt=1
+	rrate=0; trate=0
+	if [ "$pt" -gt 0 ] && [ "$rx" -ge "$prx" ]; then rrate=$(((rx-prx)/dt)); trate=$(((tx-ptx)/dt)); fi
+	sv=$(active_server)
+	svc=stopped
+	ubus -S call service list '{"name":"meownetvpn"}' 2>/dev/null | grep -q '"running":true' && svc=running
+	cnt=—; [ -r "$STATE_DIR/subnets.count" ] && read -r cnt < "$STATE_DIR/subnets.count"
+	echo "version: $VERSION"
+	echo "service: $svc"
+	echo "xray:    $(pgrep -f '/usr/bin/xray' >/dev/null && echo up || echo down)"
+	echo "tun2socks: $(pgrep -f hev-socks5-tunnel >/dev/null && echo up || echo down)"
+	echo "server:  $(srv_get "$sv" label) ($(srv_get "$sv" address):$(srv_get "$sv" port))"
+	echo "subnets: $cnt"
+	echo "rx_rate: $rrate"
+	echo "tx_rate: $trate"
+}
+
 usage() {
 	cat <<EOF
 meownetvpn — policy routing over VLESS/Xray (podkop-style)
 
 Usage: meownetvpn <command>
   start | stop | restart     manage the service
+  reload                     apply settings; tunnels that did not change stay up
   bypass on|off|status       master switch: off = everything goes direct
   health                     per-check status (drives the UI traffic light)
   events [n]                 recent module events, newest last
@@ -160,6 +215,7 @@ Usage: meownetvpn <command>
   status                     show service + tunnel health
   test                       check tunnel exit IP + a proxied domain
   ping                       latency to server + through the tunnel
+  probe <server>             one real request through a server, prints ms
   pingall                    ICMP ping (ms) to every server's ENTRY address
   urltest [start|status]     real latency THROUGH every server (entry -> exit -> internet)
   speedtest                  measure tunnel throughput (down/up)
@@ -189,7 +245,7 @@ EOF
 }
 
 case "$1" in
-	start|stop|restart) /etc/init.d/meownetvpn "$1" ;;
+	start|stop|restart|reload) /etc/init.d/meownetvpn "$1" ;;
 	bypass)
 		# master switch: "off" tears the bypass down completely AND survives a
 		# reboot (settings.enabled=0), so nothing on the router is routed through
@@ -246,7 +302,8 @@ case "$1" in
 		else
 			emit dns bad "dnsmasq без поддержки nftset — доменные списки не работают" ""
 		fi
-		for line in $(tunnels); do
+		tun_check() {  # one line from tunnels()
+			local line="$1"
 			idx=${line%%|*}; rest=${line#*|}; kind=${rest%%|*}; g=${rest#*|}
 			if [ "$kind" = default ]; then nm="Основной"; else nm=$(grp_get "$g" label); [ -n "$nm" ] || nm="$g"; fi
 			tun=$(t_tun "$idx"); sp=$(t_socks "$idx"); mk=$(t_mark "$idx"); stn=$(t_set "$idx" "$kind" "$g")
@@ -254,7 +311,7 @@ case "$1" in
 			[ -d "/sys/class/net/$tun" ] || prob="нет интерфейса $tun"
 			[ -z "$prob" ] && ! netstat -tln 2>/dev/null | grep -q "127.0.0.1:$sp " && prob="xray не слушает порт $sp"
 			[ -z "$prob" ] && ! ip rule show 2>/dev/null | grep -q "fwmark $mk" && prob="нет правила маршрутизации"
-			[ -n "$prob" ] && { emit "tun$idx" bad "$nm: $prob" "restart"; continue; }
+			[ -n "$prob" ] && { emit "tun$idx" bad "$nm: $prob" "restart"; return; }
 			code=$(curl -fs --socks5-hostname "127.0.0.1:$sp" --max-time 6 -o /dev/null -w '%{http_code}' http://www.gstatic.com/generate_204 2>/dev/null)
 			cnt=$(nft list set $NFT_TABLE "$stn" 2>/dev/null | tr ',' '\n' | grep -cE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')
 			case "$code" in
@@ -266,7 +323,10 @@ case "$1" in
 					fi ;;
 				*) emit "tun$idx" bad "$nm: туннель не пропускает трафик" "restart" ;;
 			esac
-		done
+		}
+		par_begin
+		for line in $(tunnels); do par_run tun_check "$line"; done
+		par_end
 		# prefer the run stamp; file mtimes lie because unchanged lists are not rewritten
 		now=$(date +%s); old=-1
 		if [ -r /etc/meownetvpn/lists/.last-download ]; then
@@ -434,31 +494,17 @@ case "$1" in
 		echo "servers: $(server_list | wc -w)"
 		echo "subnets: $(nft list set $NFT_TABLE $NFT_SET 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | wc -l)"
 		;;
-	ui-status)
-		# combined dashboard poll for LuCI: status + traffic rates in ONE fork —
-		# avoids the init.d-running shell (rc.common+procd source) and a full
-		# nft set dump every 5s tick
-		rx=0; tx=0
-		[ -r /sys/class/net/$TUN/statistics/rx_bytes ] && read rx < /sys/class/net/$TUN/statistics/rx_bytes
-		[ -r /sys/class/net/$TUN/statistics/tx_bytes ] && read tx < /sys/class/net/$TUN/statistics/tx_bytes
-		now=$(date +%s); pf="$STATE_DIR/stats.prev"; pt=0; prx=0; ptx=0
-		[ -f "$pf" ] && read pt prx ptx < "$pf"
-		echo "$now $rx $tx" > "$pf"
-		dt=$((now-pt)); [ "$dt" -lt 1 ] && dt=1
-		rrate=0; trate=0
-		if [ "$pt" -gt 0 ] && [ "$rx" -ge "$prx" ]; then rrate=$(((rx-prx)/dt)); trate=$(((tx-ptx)/dt)); fi
-		sv=$(active_server)
-		svc=stopped
-		ubus -S call service list '{"name":"meownetvpn"}' 2>/dev/null | grep -q '"running":true' && svc=running
-		cnt=—; [ -r "$STATE_DIR/subnets.count" ] && read -r cnt < "$STATE_DIR/subnets.count"
-		echo "version: $VERSION"
-		echo "service: $svc"
-		echo "xray:    $(pgrep -f '/usr/bin/xray' >/dev/null && echo up || echo down)"
-		echo "tun2socks: $(pgrep -f hev-socks5-tunnel >/dev/null && echo up || echo down)"
-		echo "server:  $(srv_get "$sv" label) ($(srv_get "$sv" address):$(srv_get "$sv" port))"
-		echo "subnets: $cnt"
-		echo "rx_rate: $rrate"
-		echo "tx_rate: $trate"
+	ui-status) ui_status ;;
+	ui-load)
+		# Everything a LuCI page needs before its first paint, in ONE exec: each one
+		# costs an rpcd round trip plus a shell parsing this file, and a page made
+		# five to seven of them. Local files and counters only, nothing that waits
+		# for the network.
+		echo "@@pingcache"; cat "$STATE_DIR/ping.cache" 2>/dev/null
+		echo "@@urltest";   cat "$STATE_DIR/urltest.cache" 2>/dev/null
+		echo "@@history";   tail -n 90 "$TRAFFIC_LOG" 2>/dev/null
+		echo "@@pinghist";  tail -n 90 "$STATE_DIR/ping.csv" 2>/dev/null
+		echo "@@status";    ui_status
 		;;
 	test)
 		echo -n "tunnel exit IP: "
@@ -468,13 +514,22 @@ case "$1" in
 		curl -fs --max-time 12 --proxy "$PROXY" -o /dev/null -w "HTTP %{http_code}\n" https://core.telegram.org/ 2>/dev/null || echo "FAIL"
 		;;
 	ping)
-		sv=$(active_server); host=$(srv_get "$sv" address)
-		echo -n "server_rtt_ms: "
-		ping -c 3 -W 2 "$host" 2>/dev/null | awk -F'= ' '/min\/avg\/max/{split($2,a,"/"); printf "%.1f\n", a[2]; f=1} END{if(!f)print "n/a"}'
-		echo -n "tunnel_rtt_ms: "
-		t=$(curl -fs --proxy "$PROXY" --max-time 10 -o /dev/null -w '%{time_starttransfer}' https://www.google.com/generate_204 2>/dev/null)
-		[ -n "$t" ] && [ "$t" != "0.000000" ] && awk "BEGIN{printf \"%.0f\n\", $t*1000}" || echo "n/a"
+		host=$(srv_get "$(active_server)" address)
+		rtt_entry() {
+			echo -n "server_rtt_ms: "
+			ping -c 3 -W 2 "$host" 2>/dev/null | awk -F'= ' '/min\/avg\/max/{split($2,a,"/"); printf "%.1f\n", a[2]; f=1} END{if(!f)print "n/a"}'
+		}
+		rtt_tunnel() {
+			echo -n "tunnel_rtt_ms: "
+			t=$(curl -fs --proxy "$PROXY" --max-time 10 -o /dev/null -w '%{time_starttransfer}' https://www.google.com/generate_204 2>/dev/null)
+			[ -n "$t" ] && [ "$t" != "0.000000" ] && awk "BEGIN{printf \"%.0f\n\", $t*1000}" || echo "n/a"
+		}
+		par_begin; par_run rtt_entry; par_run rtt_tunnel; par_end
 		;;
+	probe)
+		[ -n "$2" ] && [ "$(uci -q get "$CONF.$2")" = "server" ] || { echo "usage: meownetvpn probe <server>"; exit 2; }
+		ms=$(srv_probe "$2"); [ -n "$ms" ] || { echo "no answer"; exit 1; }
+		echo "$ms" ;;
 	pingall)
 		# ICMP RTT to EVERY server so the user can pick the best one. Also caches the
 		# result so the LuCI server dropdowns can show "· Nms" without re-pinging.
@@ -488,12 +543,20 @@ case "$1" in
 			flock -n 9 || { cat "$STATE_DIR/ping.cache" 2>/dev/null; exit 0; }
 		fi
 		act=$(active_server)
+		# all distinct addresses at once: most servers share one entry, and pinging
+		# it again for each of them took 2 s per server
+		pd="$STATE_DIR/.pingall.$$"; mkdir -p "$pd"
+		for ip in $(for s in $(server_list); do srv_get "$s" address; done | sort -u); do
+			ping -c 3 -W 2 "$ip" 2>/dev/null | awk -F'= ' '/min\/avg\/max/{split($2,a,"/"); printf "%.0f", a[2]}' > "$pd/${ip##*/}" &
+		done
+		wait
 		{ for s in $(server_list); do
 			ip=$(srv_get "$s" address); lbl=$(srv_get "$s" label)
-			rtt=$(ping -c 3 -W 2 "$ip" 2>/dev/null | awk -F'= ' '/min\/avg\/max/{split($2,a,"/"); printf "%.0f", a[2]}')
+			rtt=$(cat "$pd/${ip##*/}" 2>/dev/null)
 			a=0; [ "$s" = "$act" ] && a=1
 			echo "$s|${lbl:-$s}|$ip|${rtt:-—}|$a"
 		done; } > "$STATE_DIR/ping.cache.new.$$"
+		rm -rf "$pd"
 		# publish in one rename: readers never see a half-written cache. The temp
 		# carries the pid because the lock above is conditional — on a build
 		# without flock a shared temp would just move the interleaving from
@@ -693,6 +756,8 @@ case "$1" in
 		# Probe it BEFORE either early return below; otherwise a dead server that
 		# used to be fastest can keep the bypass down until the hourly urltest.
 		cms=$(srv_probe "$cur")
+		# one unlucky moment is not a dead server, and leaving it changes the IP
+		[ -n "$cms" ] || { sleep 3; cms=$(srv_probe "$cur"); }
 		if [ -z "$cms" ]; then
 			echo "$cur $((now + BLACK_TTL))" >> "$BLACK"
 			logger -t meownetvpn "best-server: active $(srv_get "$cur" label) passes no traffic, excluding it for ${BLACK_TTL}s"
@@ -747,18 +812,27 @@ case "$1" in
 				fi
 			fi
 		fi
+		# A faster server is worth nothing to someone who is thrown out of the game
+		# for it: the exit IP changes and the game drops the session. The candidate
+		# is kept, the next check asks again. A dead server is left at once.
+		if [ "$AUTO" = 1 ] && [ -n "$cms" ] && busy_udp 2>/dev/null; then
+			logger -t meownetvpn "best-server: $(srv_get "$bs" label) is faster, but a game or a call is using the tunnel — staying"
+			echo "через VPN идёт игра или звонок — сервер не меняем"; exit 0
+		fi
 		# here: a person asked, or the win held twice, or the current server passes
 		# no traffic at all (then there is nothing to wait for)
 		rm -f "$CAND"
 		uci set $CONF.settings.active_server="$bs"; uci commit $CONF
 		echo "$bs" > "$SEEN"
 		echo "switched: $(srv_get "$bs" label) (${pms}ms $how)"
-		# every switch restarts all tunnels: leave a trace in the event log
+		# a switch changes the exit IP: leave a trace in the event log
 		logger -t meownetvpn "best-server: $(srv_get "$cur" label) -> $(srv_get "$bs" label) (${cms:-нет ответа} -> ${pms} ms, $how)"
-		/etc/init.d/meownetvpn restart >/dev/null 2>&1
+		# reload restarts only the default tunnel; 8>&- keeps its background jobs
+		# from holding our lock
+		/etc/init.d/meownetvpn reload >/dev/null 2>&1 8>&-
 		;;
 	auto-best)
-		[ "$(uci -q get $CONF.settings.auto_best)" = "1" ] || exit 0
+		[ "$(server_mode)" = fast ] || exit 0
 		/usr/bin/meownetvpn pingall >/dev/null 2>&1
 		MN_AUTO=1 /usr/bin/meownetvpn best-server >/dev/null 2>&1
 		;;
@@ -766,7 +840,9 @@ case "$1" in
 		[ "$(uci -q get $CONF.settings.sub_auto)" = "1" ] || exit 0
 		u=$(uci -q get $CONF.settings.sub_url); [ -n "$u" ] || exit 0
 		logger -t meownetvpn "auto sub-refresh"
-		/usr/bin/meownetvpn sub "$u" >/dev/null 2>&1 && { /etc/init.d/meownetvpn restart >/dev/null 2>&1; /etc/meownetvpn/update-lists.sh apply >/dev/null 2>&1; }
+		# reload, not restart: a subscription that brought nothing new for the servers
+		# in use leaves the running tunnels alone
+		/usr/bin/meownetvpn sub "$u" >/dev/null 2>&1 && /etc/init.d/meownetvpn reload >/dev/null 2>&1
 		;;
 	tunnels)
 		# per-tunnel live status: name|servers|socks|exit
@@ -783,13 +859,16 @@ case "$1" in
 			[ -n "$x" ] && echo "$x" > "$c"
 			echo "$x"
 		}
-		ex=$(exit_ip "$base" "$2")
-		echo "default|$(srv_get "$(active_server)" label)|$base|${ex:-—}"
+		tun_line() {  # name servers socks [fresh]
+			ex=$(exit_ip "$3" "$4"); echo "$1|$2|$3|${ex:-—}"
+		}
+		par_begin
+		par_run tun_line default "$(srv_get "$(active_server)" label)" "$base" "$2"
 		i=0; for g in $(group_list); do [ "$(grp_get "$g" enabled)" = "0" ] && continue; i=$((i+1)); sp=$((base+i))
 			srvs=""; for s in $(grp_get "$g" server); do srvs="$srvs $(srv_get "$s" label)"; done
-			ex=$(exit_ip "$sp" "$2")
-			echo "$(grp_get "$g" label) [$(grp_get "$g" community_lists)]|${srvs# }|$sp|${ex:-—}"
+			par_run tun_line "$(grp_get "$g" label) [$(grp_get "$g" community_lists)]" "${srvs# }" "$sp" "$2"
 		done
+		par_end
 		;;
 	selfcheck)
 		# per-tunnel: name|exit|country|youtube|telegram|discord
@@ -797,6 +876,9 @@ case "$1" in
 		chk() { n="$1"; sp="$2"
 			ex=$(curl -fs --socks5-hostname 127.0.0.1:$sp --max-time 10 https://api.ipify.org 2>/dev/null)
 			[ -z "$ex" ] && { echo "$n|—|—|—|—|—"; return; }
+			t="$STATE_DIR/.sc.$$.$sp"
+			site() { curl -fs --socks5-hostname 127.0.0.1:$sp --max-time 12 -o /dev/null -w "%{http_code}" "$2" > "$t.$1" 2>/dev/null; }
+			site yt https://www.youtube.com/ & site tg https://core.telegram.org/ & site dc https://discord.com/ &
 			# asked THROUGH the tunnel (the answer is about its exit anyway): a
 			# direct lookup is exactly what a filtered uplink drops, and every
 			# country then showed as "?". ip-api.com is the second opinion.
@@ -805,13 +887,14 @@ case "$1" in
 				cc=$(curl -fs --socks5-hostname 127.0.0.1:$sp --max-time 6 'http://ip-api.com/line/?fields=countryCode' 2>/dev/null | tr -d "\n\r ") ;;
 			esac
 			case "$cc" in [A-Z][A-Z]) ;; *) cc="" ;; esac
-			yt=$(curl -fs --socks5-hostname 127.0.0.1:$sp --max-time 12 -o /dev/null -w "%{http_code}" https://www.youtube.com/ 2>/dev/null)
-			tg=$(curl -fs --socks5-hostname 127.0.0.1:$sp --max-time 12 -o /dev/null -w "%{http_code}" https://core.telegram.org/ 2>/dev/null)
-			dc=$(curl -fs --socks5-hostname 127.0.0.1:$sp --max-time 12 -o /dev/null -w "%{http_code}" https://discord.com/ 2>/dev/null)
+			wait
+			yt=$(cat "$t.yt"); tg=$(cat "$t.tg"); dc=$(cat "$t.dc"); rm -f "$t".*
 			echo "$n|$ex|${cc:-?}|${yt:-000}|${tg:-000}|${dc:-000}"
 		}
-		chk "default" "$base"
-		i=0; for g in $(group_list); do [ "$(grp_get "$g" enabled)" = "0" ] && continue; i=$((i+1)); chk "$(grp_get "$g" label)" "$((base+i))"; done
+		par_begin
+		par_run chk "default" "$base"
+		i=0; for g in $(group_list); do [ "$(grp_get "$g" enabled)" = "0" ] && continue; i=$((i+1)); par_run chk "$(grp_get "$g" label)" "$((base+i))"; done
+		par_end
 		;;
 	ping-history) [ -f "$STATE_DIR/ping.csv" ] && cat "$STATE_DIR/ping.csv" || true ;;
 	version) echo "$VERSION" ;;
@@ -1062,7 +1145,7 @@ case "$1" in
 				[ -n "$3" ] || { echo "usage: meownetvpn server use <name>"; exit 1; }
 				[ "$(uci -q get $CONF.$3)" = "server" ] || { echo "no such server: $3"; exit 1; }
 				uci set $CONF.settings.active_server="$3"; uci commit $CONF
-				echo "active server -> $3; run: meownetvpn restart" ;;
+				echo "active server -> $3; run: meownetvpn reload" ;;
 			*) echo "usage: meownetvpn server [list|add|del <name>|use <name>]" ;;
 		esac ;;
 	group)

@@ -2,12 +2,13 @@ config meownetvpn 'settings'
 	option enabled '1'
 	# which `config server` section is currently live
 	option active_server 'main'
-	# automatically switch to the next server if the active one fails
-	option failover '1'
+	# what may change the server (and so your public IP) without you:
+	#   stable  only a confirmed dead server is left, never for speed (default)
+	#   fixed   nothing: the module only restarts the tunnel. Best for games
+	#   fast    also move to a noticeably faster server (checked every 15 min)
+	option server_mode 'stable'
 	# auto-update the module from github (checked weekly via cron)
 	option auto_update '0'
-	# auto-pick the lowest-latency server (re-checked every 15 min via cron)
-	option auto_best '0'
 	# subscription URL (saved on import) + auto re-fetch it daily to rotate blocked IPs
 	option sub_url ''
 	option sub_auto '0'

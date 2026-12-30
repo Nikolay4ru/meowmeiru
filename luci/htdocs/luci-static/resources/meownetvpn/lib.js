@@ -198,20 +198,36 @@ var Base = baseclass.extend({
   utMeta: {},
   utNote: {},
 
-  // load uci + the cached server pings into this.pingMap / this.utMap
+  // Load uci plus everything the first paint needs, in one exec: `ui-load` prints
+  // "@@name" and that section's text. Each separate exec is an rpcd round trip and
+  // a fresh shell on the router, and a page used to make five to seven.
   loadBase: function(){
     var self=this;
     return Promise.all([
       uci.load('meownetvpn'),
-      fs.exec('/usr/bin/meownetvpn',['pingcache']).catch(function(){ return {stdout:''}; }),
-      fs.exec('/usr/bin/meownetvpn',['urltest','status']).catch(function(){ return {stdout:''}; })
+      fs.exec('/usr/bin/meownetvpn',['ui-load']).catch(function(){ return {stdout:''}; })
     ]).then(function(res){
+      var sec={}, cur='';
+      ((res[1]&&res[1].stdout)||'').split('\n').forEach(function(l){
+        if(l.slice(0,2)==='@@'){ cur=l.slice(2); sec[cur]=[]; } else if(cur) sec[cur].push(l); });
+      var txt=function(k){ return (sec[k]||[]).join('\n').trim(); };
       self.pingMap={};
-      ((res[1]&&res[1].stdout)||'').trim().split('\n').forEach(function(l){
+      txt('pingcache').split('\n').forEach(function(l){
         var f=l.split('|'); if(f[0]) self.pingMap[f[0]]=f[3]; });
-      self.parseUrltest((res[2]&&res[2].stdout)||'');
+      self.parseUrltest(txt('urltest'));
+      self._hist=txt('history'); self._pingHist=txt('pinghist');
+      self._pre=txt('status') ? { t:Date.now(), out:txt('status') } : null;
       return res;
     });
+  },
+
+  // What may change the server without a person asking. Routers set up before this
+  // option existed have only the two old switches; same rule as server_mode() in
+  // the CLI, the watchdog and init.d.
+  serverMode: function(){
+    var g=function(k){ return uci.get('meownetvpn','settings',k); }, m=g('server_mode');
+    if(m==='stable'||m==='fixed'||m==='fast') return m;
+    return g('auto_best')==='1' ? 'fast' : (g('failover')==='0' ? 'fixed' : 'stable');
   },
 
   // "#ts=<epoch>|state=running|done=N|total=M" then "<sec>|<label>|<ms|—>|<note>"
@@ -349,11 +365,10 @@ var Base = baseclass.extend({
     catch(e){ return; }
     var etag=function(u,mode){ return fetch(u,{cache:mode,credentials:'same-origin'})
       .then(function(r){ return r.headers.get('ETag')||''; }).catch(function(){ return ''; }); };
-    var urls=self.assetUrls(), stale=false;
-    return urls.reduce(function(p,u){ return p.then(function(){
+    return Promise.all(self.assetUrls().map(function(u){
       return etag(u,'force-cache').then(function(a){ return etag(u,'no-cache').then(function(b){
-        if(a && b && a!==b) stale=true; }); }); }); }, Promise.resolve())
-      .then(function(){ if(stale) location.reload(); });
+        return !!(a && b && a!==b); }); }); }))
+      .then(function(r){ if(r.indexOf(true)>=0) location.reload(); });
   },
 
   // follow a background `self-update start`: the current step, then a cache refresh
@@ -397,6 +412,7 @@ var Base = baseclass.extend({
     var self=this;
     var b=E('button',{'class':'cbi-button '+cls, click: ui.createHandlerFn(self,function(){
       b._busy=true; b.setAttribute('disabled',''); var orig=b.textContent; b.textContent=label+'…';
+      self._pre=null;   // the action changes the state the page was loaded with
       return fn().then(function(txt){ if(txt!=null && out){ out.style.display='block'; out.textContent=txt; } })
         .finally(function(){ b._busy=false; b.textContent=orig; self.refreshStatus(); });
     })}, label);
@@ -455,7 +471,8 @@ var Base = baseclass.extend({
 
   drawPingChart: function(){
     var self=this; if(!self._pingsvg) return Promise.resolve();
-    return self.exec(['ping-history']).then(function(csv){
+    var have=self._pingHist; self._pingHist=null;   // the first draw came with the page
+    return (have!=null ? Promise.resolve(have) : self.exec(['ping-history'])).then(function(csv){
       var b=[]; (csv||'').trim().split('\n').forEach(function(l){
         var f=l.split(','); if(f.length>=2){ var v=parseInt(f[1]); if(!isNaN(v)) b.push(v); } });
       b=b.slice(-90);
@@ -612,9 +629,12 @@ var Base = baseclass.extend({
     if(!self._v && !self._badge) return Promise.resolve();   // page has no live status widgets
     // the header asks once on its own and pages ask again on load: one fork is enough
     if(self._rsP) return self._rsP;
-    // ui-status = status + traffic rates in one CLI fork (the 5s hot path)
-    return self._rsP=this.exec(['ui-status']).then(function(out){
+    // ui-status = status + traffic rates in one CLI fork (the 5s hot path); what
+    // loadBase brought is used while it is fresh, so the state is there at once
+    var pre=self._pre&&Date.now()-self._pre.t<4000 ? self._pre.out : null;
+    return self._rsP=(pre ? Promise.resolve(pre) : this.exec(['ui-status'])).then(function(out){
       var s=self.parse(out);
+      if(self._ver && s.version) self._ver.textContent='v'+s.version;
       var svc=(s.service==='running'), xray=(s.xray==='up'), tun=(s.tun2socks==='up');
       var connected=svc&&xray&&tun;
       if(self._v){
@@ -650,12 +670,11 @@ var Base = baseclass.extend({
 
   // page header: brand, what this page is, module version, live connection badge
   brandBar: function(subtitle){
-    var ver=E('span',{'class':'mk-ver'},'…');
+    var ver=this._ver=E('span',{'class':'mk-ver'},'…');   // filled by refreshStatus
     var self=this;
     this._badge=E('span',{'class':'mk-badge'},'…');
     // every page carries the badge, not only those that poll the status
     setTimeout(function(){ self.refreshStatus(); self.checkStale(); }, 0);
-    this.exec(['version']).then(function(v){ v=(v||'').trim(); ver.textContent=v?('v'+v):''; });
     return E('div',{'class':'mk-head'},[
       E('h2',{},'meowMieru'),
       E('span',{'class':'mk-sub'}, subtitle||_('маршрутизация через VPN')),

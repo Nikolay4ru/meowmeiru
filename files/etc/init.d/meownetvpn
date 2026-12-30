@@ -16,6 +16,7 @@ CONF="meownetvpn"
 NFT_TABLE="inet meownetvpn"
 NFT_SET="meownetvpn_subnets"
 RUN_DIR="/var/run/meownetvpn"
+APPLIED_SUM="/tmp/meownetvpn/applied.sum"   # written by update-lists.sh
 
 log() { logger -t meownetvpn "$1"; }
 uci_get() { uci -q get "$CONF.settings.$1"; }
@@ -28,6 +29,16 @@ srv_usable() {
 	[ -n "$(srv_get "$1" address)" ] && [ -n "$(srv_get "$1" port)" ] && [ -n "$(srv_get "$1" uuid)" ]
 }
 grp_get() { uci -q get "$CONF.$1.$2"; }
+
+# How the server may change without a person asking (same rule in the watchdog and
+# the CLI, see watchdog.sh): stable | fixed | fast.
+server_mode() {
+	local m; m=$(uci_get server_mode)
+	case "$m" in stable|fixed|fast) echo "$m"; return ;; esac
+	if [ "$(uci_get auto_best)" = "1" ]; then echo fast
+	elif [ "$(uci_get failover)" = "0" ]; then echo fixed
+	else echo stable; fi
+}
 
 server_list() { uci show "$CONF" 2>/dev/null | sed -n "s/^$CONF\.\([^.=]*\)=server$/\1/p"; }
 group_list()  { uci show "$CONF" 2>/dev/null | sed -n "s/^$CONF\.\([^.=]*\)=group$/\1/p"; }
@@ -107,8 +118,8 @@ tunnel_servers() {
 # tunnel long before Xray sees the packet. Leaving it on only costs a parse of
 # every first payload and can rewrite the destination of a connection that was
 # deliberately addressed by IP.
-write_xray_conf_f() {  # file socks server_section
-	local f="$1" socks="$2" s="$3"
+write_xray_conf_f() {  # file socks server_section [config in use now]
+	local f="$1" socks="$2" s="$3" prev="$4" ips one
 	local addr port uuid sni host path net sec flow fp xmode alpn insec lvl stream tls xex dial
 	addr=$(srv_get "$s" address); port=$(srv_get "$s" port)
 	uuid=$(srv_get "$s" uuid); [ -n "$uuid" ] || uuid=$(srv_get "$s" username)
@@ -153,7 +164,16 @@ write_xray_conf_f() {  # file socks server_section
 	# with a config that is otherwise correct and a bypass rule already in place, so
 	# nothing in the logs points at DNS. serverName and the Host header keep the
 	# name, which is all TLS and the HTTP layer care about.
-	dial=$(srv_ips "$addr" | head -1)
+	ips=$(srv_ips "$addr")
+	dial=$(echo "$ips" | head -1)
+	# A name with several addresses comes back in a new order every time. Keep the
+	# address in use while it is still valid, or every reload would see a "changed"
+	# config and drop the tunnel for nothing.
+	if [ -n "$prev" ] && [ -s "$prev" ]; then
+		for one in $ips; do
+			grep -qF "\"address\": \"$one\"" "$prev" && { dial="$one"; break; }
+		done
+	fi
 	[ -n "$dial" ] || dial="$addr"
 	mkdir -p "$RUN_DIR"
 	{
@@ -269,6 +289,8 @@ ip4_ok() {
 # ── nftables: one table, a set + marking rule per tunnel ─────────────────────
 setup_nft_all() {
 	local sets="" pre="" out="" fwd="" post="" defrule="" tunset="" srvips="" line idx kind g tun mark setname a s rs rc err one
+	# new sets start empty: tell update-lists.sh that a light apply will not do
+	nft list set $NFT_TABLE $NFT_SET >/dev/null 2>&1 || rm -f "$APPLIED_SUM"
 	sets="	set meownetvpn_direct { type ipv4_addr; flags interval; auto-merge; }"
 	for line in $(tunnels); do
 		idx=${line%%|*}; kind=$(echo "$line" | cut -d'|' -f2); g=$(echo "$line" | cut -d'|' -f3)
@@ -324,8 +346,10 @@ setup_nft_all() {
 	# the tunnel, so on a cold start (tunnel not up yet) resolution can fail exactly
 	# when the bypass matters most. The cache is what breaks that circle — same
 	# shape of deadlock as NTP-by-hostname, which is why NTP is pinned to IPs.
-	for s in $(server_list); do
-		for one in $(srv_ips "$(srv_get "$s" address)"); do
+	# One lookup per distinct name: a subscription lists a dozen countries behind
+	# one entry host, and a lookup per server held up every start.
+	for a in $(uci show "$CONF" 2>/dev/null | sed -n "s/^$CONF\.[^.=]*\.address='\(.*\)'\$/\1/p" | sort -u); do
+		for one in $(srv_ips "$a"); do
 			srvips="$srvips$one, "
 		done
 	done
@@ -394,7 +418,7 @@ EOF
 		# fails too, put back whatever was still protecting traffic.
 		log "nft: incremental load failed ($err) — replacing the table"
 		nft list table $NFT_TABLE > "$rs.prev" 2>/dev/null
-		nft delete table $NFT_TABLE 2>/dev/null
+		nft delete table $NFT_TABLE 2>/dev/null; rm -f "$APPLIED_SUM"
 		rc=0; err=$(nft -f "$rs" 2>&1) || rc=$?
 		[ "$rc" -ne 0 ] && nft -f "$rs.prev" 2>/dev/null
 	fi
@@ -438,7 +462,7 @@ EOF2
 	# the marking ruleset is in: a failed DNS hijack must not abort the start
 	return 0
 }
-teardown_nft() { nft delete table $NFT_TABLE 2>/dev/null; }
+teardown_nft() { nft delete table $NFT_TABLE 2>/dev/null; rm -f "$APPLIED_SUM"; }
 
 # Bring the lan zone's device list in line with the tunnels we run, in ONE pass.
 # Args: every mtunN that should be a member (no args = remove them all).
@@ -469,14 +493,14 @@ sync_fw_zone() {
 }
 
 setup_cron() {
-	local cron="/etc/crontabs/root" iv
-	touch "$cron"
-	sed -i '/meownetvpn\/\(watchdog\|update-lists\)\.sh/d;/meownetvpn sample/d;/meownetvpn pingall/d;/meownetvpn update-auto/d;/meownetvpn auto-best/d;/meownetvpn sub-refresh/d;/meownetvpn heartbeat/d' "$cron"
+	local live="/etc/crontabs/root" cron="$RUN_DIR/crontab.new" iv hbiv
+	mkdir -p "$RUN_DIR" "${live%/*}"; touch "$live"
+	sed '/meownetvpn\/\(watchdog\|update-lists\)\.sh/d;/meownetvpn sample/d;/meownetvpn pingall/d;/meownetvpn update-auto/d;/meownetvpn auto-best/d;/meownetvpn sub-refresh/d;/meownetvpn heartbeat/d' "$live" > "$cron"
 	[ "$(uci_get watchdog)" = "1" ] && echo "*/5 * * * * /etc/meownetvpn/watchdog.sh" >> "$cron"
 	echo "* * * * * /usr/bin/meownetvpn sample" >> "$cron"
 	# feature-gated entries only when the feature is on — an entry that execs the
 	# CLI just to exit 0 still costs crond->sh->uci forks every interval
-	if [ "$(uci_get auto_best)" = "1" ]; then
+	if [ "$(server_mode)" = fast ]; then
 		echo "*/10 * * * * /usr/bin/meownetvpn pingall >/dev/null 2>&1" >> "$cron"
 		echo "*/15 * * * * /usr/bin/meownetvpn auto-best >/dev/null 2>&1" >> "$cron"
 	else
@@ -493,6 +517,9 @@ setup_cron() {
 	fi
 	iv=$(uci_get update_interval)
 	[ -n "$iv" ] && [ "$iv" != "0" ] && echo "23 5 */$(( iv/24>0 ? iv/24 : 1 )) * * /etc/meownetvpn/update-lists.sh download" >> "$cron"
+	# the crontab lives on flash and every reload comes through here
+	if cmp -s "$cron" "$live"; then rm -f "$cron"; return 0; fi
+	cat "$cron" > "$live"; rm -f "$cron"
 	/etc/init.d/cron enable >/dev/null 2>&1; /etc/init.d/cron restart >/dev/null 2>&1
 }
 
@@ -512,6 +539,8 @@ bring_up_tunnel() {
 		ip route replace blackhole default table "$table" metric 100 2>/dev/null
 		ip rule del fwmark "$mark" lookup "$table" 2>/dev/null
 		ip rule add fwmark "$mark" lookup "$table" 2>/dev/null
+	else
+		ip route del blackhole default table "$table" metric 100 2>/dev/null
 	fi
 	if [ "$kind" = default ]; then
 		xconf="$RUN_DIR/xray.json"; hev="$RUN_DIR/hev.yml"; up="$RUN_DIR/up0.sh"
@@ -530,24 +559,36 @@ bring_up_tunnel() {
 
 	srv_usable "$first" || { log "tunnel $idx ($kind $g): server $first has no address/port/uuid, skip"; return 1; }
 	[ -x /usr/bin/xray ] || { log "tunnel $idx ($kind $g): /usr/bin/xray is missing, skip"; return 1; }
-	write_xray_conf_f "$xconf" "$socks" "$first"
+	write_xray_conf_f "$xconf.new" "$socks" "$first" "$xconf"
 	# Validate before procd is told to keep it alive. A config Xray refuses makes
 	# procd respawn it every 5 s for ever, and the tun device would come up beside
 	# it either way — a tunnel that logs "up" and swallows every packet.
-	if ! /usr/bin/xray run -test -c "$xconf" >/dev/null 2>&1; then
+	# A file left at $xconf has passed this check already, so an unchanged config
+	# skips it: starting xray just to test takes a second or two on a router.
+	# a changed config is a changed exit: drop the exit IP the CLI cached for LuCI
+	cmp -s "$xconf.new" "$xconf" || rm -f "/tmp/meownetvpn/exit.$socks"
+	if cmp -s "$xconf.new" "$xconf"; then
+		rm -f "$xconf.new"
+	# xray picks the parser by the file extension, so test it under its real name
+	elif mv "$xconf.new" "$xconf" && ! /usr/bin/xray run -test -c "$xconf" >/dev/null 2>&1; then
 		log "tunnel $idx ($kind $g): xray rejected the generated config, skip"
+		rm -f "$xconf"
 		return 1
 	fi
 	procd_open_instance "$xi"
 	procd_set_param command /usr/bin/xray run -c "$xconf"
 	procd_set_param env GOGC=20 GOMEMLIMIT=$gml XRAY_LOCATION_ASSET="$RUN_DIR"
+	# procd compares these files' hashes on reload and restarts only the instance
+	# whose file changed: see reload_service
+	procd_set_param file "$xconf"
 	procd_set_param respawn 3600 5 0
 	procd_close_instance
 	procd_open_instance "$ti"
 	procd_set_param command /usr/bin/hev-socks5-tunnel "$hev"
+	procd_set_param file "$hev" "$up"
 	procd_set_param respawn 3600 5 0
 	procd_close_instance
-	log "tunnel up: idx=$idx kind=$kind ${g:+grp=$g }engine=$eng tun=$tun socks=$socks mark=$mark"
+	log "tunnel up: idx=$idx kind=$kind ${g:+grp=$g }server=$first tun=$tun socks=$socks mark=$mark"
 }
 
 start_service() {
@@ -653,6 +694,8 @@ stop_service() {
 		teardown_nft
 	fi
 	for d in $tuns; do ip link del "$d" 2>/dev/null; done
+	# a restart is a recovery: let it pick the entry address and test afresh
+	rm -f "$RUN_DIR"/xray*.json
 	# Drop conntrack entries that still carry a tunnel mark. Their remote peer saw
 	# the tunnel's exit IP; once the tunnel is gone the same flow would continue
 	# from the WAN IP and the peer rejects it. Opportunistic — conntrack-tools is
@@ -672,7 +715,31 @@ stop_service() {
 	log "stopped"
 }
 
-reload_service() { MN_RELOAD=1; stop; MN_RELOAD=; start; }
+# Remove the routing of tunnels that are no longer configured (a group switched off
+# or deleted). procd stops their processes, and mtunN goes away with hev.
+prune_tunnels() {
+	local line idx keep=" " m t
+	for line in $(tunnels); do idx=${line%%|*}; keep="$keep$(t_mark "$idx") "; done
+	ip rule show 2>/dev/null | sed -n 's/.*fwmark \(0x104[0-9a-f]*\) lookup \(104[0-9]*\).*/\1 \2/p' \
+	| while read -r m t; do
+		case "$keep" in *" $m "*) continue ;; esac
+		ip rule del fwmark "$m" lookup "$t" 2>/dev/null
+		ip route flush table "$t" 2>/dev/null
+		command -v conntrack >/dev/null 2>&1 && conntrack -D -m "$m" >/dev/null 2>&1
+	done
+}
+# Reload runs on every "Save & Apply" in LuCI, on every server change and on the
+# nightly subscription refresh. It used to stop and start every tunnel, so ticking
+# a list or refreshing an unchanged subscription threw everyone out of their game.
+# `start` alone is enough: it rewrites the configs, and procd restarts only the
+# processes whose config really changed.
+reload_service() {
+	if [ "$(uci_get enabled)" = "1" ] && [ "$(cat /etc/meownet-role 2>/dev/null)" != "node" ]; then
+		start; prune_tunnels
+	else
+		MN_RELOAD=1; stop; MN_RELOAD=; start
+	fi
+}
 # /etc/rc.common's restart() is a plain stop+start with no MN_RELOAD, and `restart`
 # is what every automated recovery path calls — watchdog, auto-best, sub-refresh,
 # the CLI — never `reload`. That took the full-teardown path on each of them: the

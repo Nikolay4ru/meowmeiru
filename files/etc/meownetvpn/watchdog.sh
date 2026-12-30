@@ -17,10 +17,18 @@
 #                                 fallback for a group that names none
 #   meownetvpn.<server>.failover    '0' keeps that server out of automatic
 #                                 rotation (see failover_pool below)
+#   meownetvpn.settings.server_mode stable | fixed | fast, see server_mode()
 
 CONF="meownetvpn"
 [ "$(uci -q get $CONF.settings.enabled)" = "1" ] || exit 0
 [ "$(uci -q get $CONF.settings.watchdog)" = "1" ] || exit 0
+
+# One run at a time: confirming a failure and testing candidates can outlast the
+# five minutes to the next cron tick, and two runs would each move the server.
+if command -v flock >/dev/null 2>&1; then
+	exec 9>/tmp/meownetvpn.wd.lock
+	flock -n 9 || exit 0
+fi
 
 BASE=$(uci -q get $CONF.settings.socks_port || echo 1180)
 NFT_TABLE="inet meownetvpn"
@@ -48,29 +56,70 @@ t_set()   { [ "$2" = default ] && echo "meownetvpn_subnets" || echo "meownetvpn_
 DCONF=$(ls /tmp/dnsmasq.*.d/meownetvpn-domains.conf /tmp/dnsmasq.d/meownetvpn-domains.conf 2>/dev/null | head -1)
 if [ ! -s "$DCONF" ]; then
 	logger -t meownetvpn-wd "domain drop-in missing — reapplying lists"
-	/etc/meownetvpn/update-lists.sh apply >/dev/null 2>&1
+	/etc/meownetvpn/update-lists.sh apply >/dev/null 2>&1 9>&-
 fi
+
+# How the server may change without a person asking (same rule in init.d and the CLI):
+#   stable  stay on the chosen server, leave it only when it is confirmed dead
+#   fixed   never leave it
+#   fast    stable + auto-best moving to a faster server
+# A changed server is a changed exit IP, and games and calls drop the session on
+# that. Unset = derived from the two switches this option replaced.
+server_mode() {
+	local m; m=$(uci -q get $CONF.settings.server_mode)
+	case "$m" in stable|fixed|fast) echo "$m"; return ;; esac
+	if [ "$(uci -q get $CONF.settings.auto_best)" = "1" ]; then echo fast
+	elif [ "$(uci -q get $CONF.settings.failover)" = "0" ]; then echo fixed
+	else echo stable; fi
+}
 
 # Probe target, most specific first. A group exists to carry ONE service, and
 # gstatic answering through its SOCKS port says nothing about whether that
 # service is reachable over it — point the group at something it actually routes:
 #   uci set meownetvpn.gYouTube.probe_url='https://www.youtube.com/generate_204'
+DEFAULT_PROBE="http://www.gstatic.com/generate_204"
 probe_url() {  # $1 = group section ("" for the default tunnel)
 	local u=""
 	[ -n "$1" ] && u=$(uci -q get "$CONF.$1.probe_url")
 	[ -n "$u" ] || u=$(uci -q get "$CONF.settings.probe_url")
-	[ -n "$u" ] || u="http://www.gstatic.com/generate_204"
+	[ -n "$u" ] || u="$DEFAULT_PROBE"
 	echo "$u"
 }
 
 probe() {  # $1 = socks port, $2 = url
-	curl -fs --socks5-hostname "127.0.0.1:$1" --max-time 12 -o /dev/null \
+	curl -fs --socks5-hostname "127.0.0.1:$1" --max-time 8 -o /dev/null \
 		-w '%{http_code}' "$2" 2>/dev/null
 }
 # Any 2xx/3xx means the request came back THROUGH the tunnel, which is all this
 # proves. Not a fixed 204/200/30x list any more: a user-supplied probe_url may
 # legitimately answer 206 or 307, and a false failure here costs a bounce.
 ok() { case "$1" in 2??|3??) return 0 ;; *) return 1 ;; esac; }
+
+# One lost request is not a dead tunnel. Every "failure" here kills xray, and with
+# it every game and call in progress, so ask three times over ~20 s first. When
+# nobody named a probe_url, the second try asks another service: gstatic being
+# unreachable from one exit says nothing about the exit.
+tunnel_alive() {  # $1 = socks port, $2 = group section ("" = default tunnel)
+	local url alt try
+	url=$(probe_url "$2"); alt="$url"
+	[ "$url" = "$DEFAULT_PROBE" ] && alt="http://cp.cloudflare.com/generate_204"
+	for try in "$url" "$alt" "$url"; do
+		ok "$(probe "$1" "$try")" && return 0
+		sleep 3
+	done
+	return 1
+}
+
+# Is there internet at all without the VPN? With the provider down every server
+# looks dead, and neither killing xray nor moving to another exit helps.
+uplink_ok() {
+	local ip
+	for ip in 77.88.8.8 1.1.1.1 9.9.9.9; do
+		ping -c 1 -W 2 "$ip" >/dev/null 2>&1 && return 0
+	done
+	# some providers drop ICMP
+	ok "$(curl -s -m 6 -o /dev/null -w '%{http_code}' http://ya.ru/ 2>/dev/null)"
+}
 
 NTP_FALLBACK_IPS="89.109.251.21 194.190.168.1 162.159.200.1"
 CLOCK_TOLERANCE=60
@@ -186,7 +235,7 @@ repair_path() {  # $1 = idx, $2 = kind, $3 = group, $4 = label
 			logger -t meownetvpn-wd "$4: set $sn is gone — so is the ruleset; the default tunnel rebuilds it"
 		elif reload_throttled; then
 			logger -t meownetvpn-wd "$4: set $sn is gone — reloading to rebuild the ruleset"
-			/etc/init.d/meownetvpn reload >/dev/null 2>&1
+			/etc/init.d/meownetvpn reload >/dev/null 2>&1 9>&-
 		else
 			logger -t meownetvpn-wd "$4: set $sn is gone and a reload was already tried this hour — not retrying"
 		fi
@@ -281,11 +330,22 @@ last_resort_pool() {
 		done
 }
 
-# Rotations since the last successful probe. Reset on success, so this counts a
-# losing streak rather than lifetime churn; only a streak long enough to have
-# walked the whole preferred pool justifies reaching for the opted-out exits.
-ROT_STAMP="$STATE_DIR/rotations"
-rotations() { local n=0; [ -r "$ROT_STAMP" ] && read -r n < "$ROT_STAMP"; case "$n" in ''|*[!0-9]*) n=0 ;; esac; echo "$n"; }
+# The server to move to: the preferred ones after the current in uci order, then
+# the opted-out ones, and only one that has just passed a real request (through a
+# throw-away xray, see `meownetvpn probe`). Moving blind walked the tunnel from one
+# dead server to the next, five minutes and one more exit IP at a time. Prints
+# nothing when none passes; the caller then stays where it is.
+next_live_server() {  # $1 = current server
+	local s
+	for s in $(failover_pool | awk -v c="$1" '
+			$0 == c { f = 1; next } f { print; next } { head = head $0 "\n" }
+			END { printf "%s", head }') $(last_resort_pool); do
+		[ "$s" = "$1" ] && continue
+		if /usr/bin/meownetvpn probe "$s" >/dev/null 2>&1 9>&-; then echo "$s"; return 0; fi
+		logger -t meownetvpn-wd "failover: $s passes no traffic either, trying the next one"
+	done
+	return 1
+}
 
 # ---- default tunnel -------------------------------------------------------
 deffail=0
@@ -293,9 +353,11 @@ defpath=$(path_fault 0 default "")
 if [ -n "$defpath" ]; then
 	deffail=$(strike default)
 	logger -t meownetvpn-wd "default tunnel data path broken: $defpath, strike $deffail/2"
-elif ok "$(probe "$BASE" "$(probe_url "")")"; then
+elif tunnel_alive "$BASE" ""; then
 	clear_strike default
-	rm -f "$ROT_STAMP"   # the streak is over; opted-out exits go back off the table
+elif ! uplink_ok; then
+	logger -t meownetvpn-wd "no internet without the VPN either — leaving the tunnels and the server alone"
+	exit 0
 else
 	# Before blaming the exit: a clock that drifted breaks every handshake, and no
 	# amount of failover repairs that. It bites both engines for different reasons —
@@ -303,7 +365,7 @@ else
 	# exit is at fault — so the check belongs here, ahead of any server-level
 	# escalation.
 	if clock_resync; then
-		/etc/init.d/meownetvpn restart >/dev/null 2>&1
+		/etc/init.d/meownetvpn restart >/dev/null 2>&1 9>&-
 		clear_strike default
 		exit 0
 	fi
@@ -329,7 +391,7 @@ for g in $(uci show "$CONF" 2>/dev/null | sed -n "s/^$CONF\.\([^.=]*\)=group\$/\
 		n=$(strike "$g")
 		logger -t meownetvpn-wd "group $g data path broken: $fault, strike $n"
 		repair_path "$i" group "$g" "group $g"
-	elif ok "$(probe "$port" "$(probe_url "$g")")"; then
+	elif tunnel_alive "$port" "$g"; then
 		clear_strike "$g"
 	else
 		n=$(strike "$g")
@@ -355,41 +417,38 @@ if [ "$deffail" -lt 2 ]; then
 	rm -f "$STATE_DIR/flaps"
 fi
 
-servers=$(failover_pool)
-cnt=$(echo $servers | wc -w)
-# Once the losing streak is as long as the preferred pool, every preferred exit
-# has had its turn and failed. Widen to the opted-out exits rather than keep
-# cycling the dead ones — loudly, because a fleet quietly leaving through the
-# very exit it was configured to avoid must not pass unnoticed.
-rot=$(rotations)
-if [ "$rot" -ge "$cnt" ]; then
-	extra=$(last_resort_pool)
-	if [ -n "$extra" ]; then
-		servers="$servers $extra"
-		cnt=$(echo $servers | wc -w)
-		logger -t meownetvpn-wd "every preferred exit failed ($rot rotations) — falling back to opted-out exits"
-	fi
-fi
-# Rotate only when the EXIT is what failed. A broken data path is the router's
-# own doing — swapping servers would blame the wrong end and, five minutes at a
-# time, walk the tunnel through the whole pool while the restart below is the
-# thing that actually rebuilds the routing.
-if [ -z "$defpath" ] && [ "$(uci -q get $CONF.settings.failover)" != "0" ] && [ "$cnt" -gt 1 ]; then
-	cur=$(uci -q get $CONF.settings.active_server)
-	next=$(echo "$servers" | tr ' ' '\n' | awk -v c="$cur" 'f{print;exit} $0==c{f=1}')
-	# empty when the active server is last in the pool — or is not in it at all
-	# because it is opted out, in which case moving to the first eligible one is
-	# exactly what should happen
-	[ -n "$next" ] || next=$(echo $servers | awk '{print $1}')
-	uci set $CONF.settings.active_server="$next"; uci commit $CONF
-	echo $(( rot + 1 )) > "$ROT_STAMP"
-	# tell best-server this move was ours, not a person's: a hand-picked
-	# server pauses auto-best for hours, a failover must not
-	mkdir -p /tmp/meownetvpn; echo "$next" > /tmp/meownetvpn/failover.to
-	logger -t meownetvpn-wd "failover: $cur -> $next, restarting"
+# Move only when the EXIT is what failed. A broken data path is the router's own
+# doing: another server would not repair it, the restart below does.
+if [ -n "$defpath" ]; then
+	logger -t meownetvpn-wd "default tunnel data path still broken — restarting meownetvpn"
+elif [ "$(server_mode)" = fixed ]; then
+	logger -t meownetvpn-wd "default tunnel down twice — restarting meownetvpn, the server is fixed and stays"
 else
-	logger -t meownetvpn-wd "default tunnel down twice — restarting meownetvpn"
+	# unset or pointing at a deleted section: init.d then runs the first server
+	cur=$(uci -q get $CONF.settings.active_server)
+	[ -n "$cur" ] && [ "$(uci -q get "$CONF.$cur")" = "server" ] || \
+		cur=$(uci show "$CONF" 2>/dev/null | sed -n "s/^$CONF\.\([^.=]*\)=server\$/\1/p" | head -1)
+	next=$(next_live_server "$cur")
+	if [ -n "$next" ]; then
+		uci set $CONF.settings.active_server="$next"; uci commit $CONF
+		# tell best-server this move was ours, not a person's: a hand-picked
+		# server pauses auto-best for hours, a failover must not
+		mkdir -p /tmp/meownetvpn; echo "$next" > /tmp/meownetvpn/failover.to
+		logger -t meownetvpn-wd "failover: $cur -> $next"
+		# reload, not restart: only the xray whose server changed is restarted,
+		# the group tunnels and their connections stay up
+		/etc/init.d/meownetvpn reload 9>&-
+		clear_strike default; rm -f "$STATE_DIR/flaps"
+		exit 0
+	fi
+	# No server passes traffic, so a restart is a long shot: once an hour, not
+	# every ten minutes.
+	if ! reload_throttled; then
+		logger -t meownetvpn-wd "no server passes traffic — staying on $cur"
+		exit 0
+	fi
+	logger -t meownetvpn-wd "no server passes traffic — staying on $cur, restarting meownetvpn once"
 fi
-/etc/init.d/meownetvpn restart
+/etc/init.d/meownetvpn restart 9>&-
 clear_strike default
 rm -f "$STATE_DIR/flaps"

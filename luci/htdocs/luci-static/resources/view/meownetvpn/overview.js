@@ -161,14 +161,12 @@ return lib.page({
     var am=act&&self.pingMap[act];
     if(am && am!=='—'){ self._q.srtt.textContent=am; self._q.srtt.className=self.pingClass(am,'net'); }
 
-    self.drawChart();
-    self.exec(['history']).then(function(csv){
-      (csv||'').trim().split('\n').forEach(function(l){
-        var f=l.split(','); if(f.length>=3) self.buf.push({rx:+f[1]||0, tx:+f[2]||0});
-      });
-      if(self.buf.length>self.MAXPTS) self.buf=self.buf.slice(-self.MAXPTS);
-      self.drawChart();
+    self.buf=[];
+    (self._hist||'').split('\n').forEach(function(l){
+      var f=l.split(','); if(f.length>=3) self.buf.push({rx:+f[1]||0, tx:+f[2]||0});
     });
+    self.buf=self.buf.slice(-self.MAXPTS);
+    self.drawChart();
 
     // see diagnostics.js: a cached lib.js must not blank the page
     self.hlth=function(){

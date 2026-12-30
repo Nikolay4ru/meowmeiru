@@ -17,6 +17,17 @@ const URLTEST_OUTPUT = [
   'srv2|Home|—|no answer'
 ].join('\n');
 
+const UI_LOAD_OUTPUT = [
+  '@@pingcache', 'srv1|Reserve|entry|123',
+  '@@urltest', URLTEST_OUTPUT,
+  '@@history', '100,10,20',
+  '@@pinghist', '100,33',
+  '@@status', 'version: 3.4.0', 'service: running', 'xray:    up', 'tun2socks: up', ''
+].join('\n');
+
+const calls = [];
+let settings = {};
+
 function element(tag, attributes, children) {
   const node = {
     tag,
@@ -78,16 +89,12 @@ function loadLibrary() {
     E: element,
     poll: { add: () => {}, start: () => {}, stop: () => {} },
     ui: { createHandlerFn: (self, callback) => callback },
-    uci: { load: async () => ({}) },
+    uci: { load: async () => ({}), get: (config, section, key) => settings[key] },
     fs: {
       exec: async (executable, args) => {
         assert.equal(executable, '/usr/bin/meownetvpn');
-        if (args[0] === 'pingcache') {
-          return { code: 0, stdout: 'srv1|Reserve|entry|123\n' };
-        }
-        if (args[0] === 'urltest' && args[1] === 'status') {
-          return { code: 0, stdout: URLTEST_OUTPUT };
-        }
+        calls.push(args.join(' '));
+        if (args[0] === 'ui-load') return { code: 0, stdout: UI_LOAD_OUTPUT };
         throw new Error(`Unexpected command: ${args.join(' ')}`);
       }
     },
@@ -118,6 +125,33 @@ test('loadBase initializes URL-test maps used by overview and servers pages', as
   assert.equal(page.utMeta.state, 'done');
   assert.equal(page.utMeta.done, '2');
   assert.equal(page.utNote.srv2, 'no answer');
+});
+
+test('one exec brings everything the first paint needs', async () => {
+  const page = loadLibrary();
+  calls.length = 0;
+  await page.loadBase();
+  page._badge = element('span');
+  page._ver = element('span');
+  const status = await page.refreshStatus();
+
+  assert.deepEqual(calls, ['ui-load']);
+  assert.equal(page._hist, '100,10,20');
+  assert.equal(page._pingHist, '100,33');
+  assert.equal(status.service, 'running');
+  assert.equal(page._ver.textContent, 'v3.4.0');
+});
+
+test('server mode falls back to the two switches it replaced', () => {
+  const page = loadLibrary();
+  const mode = (values) => { settings = values; return page.serverMode(); };
+
+  assert.equal(mode({}), 'stable');
+  assert.equal(mode({ failover: '1', auto_best: '0' }), 'stable');
+  assert.equal(mode({ failover: '0' }), 'fixed');
+  assert.equal(mode({ failover: '0', auto_best: '1' }), 'fast');
+  assert.equal(mode({ server_mode: 'fixed', auto_best: '1' }), 'fixed');
+  settings = {};
 });
 
 test('URL-test helpers report measurements and failed servers', () => {

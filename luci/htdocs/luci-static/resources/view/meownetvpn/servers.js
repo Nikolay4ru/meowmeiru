@@ -11,7 +11,7 @@ return lib.page({
   render: function(){
     var self=this, m, s, o;
 
-    m=new form.Map('meownetvpn','',_('Активный сервер пропускает весь трафик, не попавший в группу. Добавьте несколько серверов для авто-переключения.'));
+    m=new form.Map('meownetvpn','',_('Активный сервер пропускает весь трафик, не попавший в группу. Когда модуль может сменить сервер сам, задаётся в «Настройках», пункт «Смена сервера».'));
 
     s=m.section(form.NamedSection,'settings','meownetvpn',_('Подключение'));
     s.anonymous=true; s.addremove=false;
@@ -21,8 +21,6 @@ return lib.page({
     uci.sections('meownetvpn','server').forEach(function(sv){
       o.value(sv['.name'], self.srvLabel(sv['.name'], (sv.label||sv['.name'])));
     });
-    o=s.option(form.Flag,'failover',_('Авто-переключение'),
-      _('Переключаться на следующий сервер, если активный перестаёт пропускать трафик.'));
 
     s=m.section(form.GridSection,'server',_('Серверы'),
       _('Активный выбирается выше. «Через сервер» — реальная задержка, проверяется кнопкой «Проверить серверы» ниже.'));
@@ -72,6 +70,15 @@ return lib.page({
       // make it active — instead of a dropdown + «Сохранить и применить» far below
       var act=uci.get('meownetvpn','settings','active_server');
       var cards=E('div',{'class':'mk-srvs'});
+      // the active server changed on the router: re-read it and repaint in place
+      var reread=function(){
+        uci.unload('meownetvpn');
+        return self.loadBase().then(function(){
+          act=uci.get('meownetvpn','settings','active_server');
+          self.paintCards();
+          return m.render();
+        }).then(function(){ self.colorPings(); return self.refreshStatus(); });
+      };
       self.paintCards=function(){
         cards.innerHTML='';
         var list=uci.sections('meownetvpn','server').slice();
@@ -82,10 +89,13 @@ return lib.page({
           if(on) a.appendChild(E('span',{'class':'mk-badge ok'},_('● активный')));
           else a.appendChild(E('button',{'class':'cbi-button cbi-button-action',
             click: ui.createHandlerFn(self,function(){
-              if(!confirm(_('Переключиться на «%s»? Соединения через VPN оборвутся на несколько секунд.').format(sv.label||sid)))
+              if(!confirm(_('Переключиться на «%s»? Внешний IP сменится: игры и звонки через основной туннель оборвутся. Группы со своим сервером не затронет.').format(sv.label||sid)))
                 return Promise.resolve();
-              return self.run(['server','use',sid]).then(function(){ return self.run(['restart']); })
-                .then(function(){ location.reload(); });
+              return self.run(['server','use',sid]).then(function(r){
+                  return r.code ? r : self.run(['reload']); })
+                .then(function(r){
+                  if(r.code){ out.style.display='block'; out.textContent=r.out; }
+                  return reread(); });
             })}, _('Сделать активным')));
           cards.appendChild(E('div',{'class':'mk-srv'+(on?' active':'')},[
             E('div',{'class':'mk-srv-h'},[ E('b',{},[sv.label||sid]) ]),
@@ -119,7 +129,7 @@ return lib.page({
             });
           }),
           self.mkBtn('bestsrv','cbi-button-positive',_('Выбрать лучший сейчас'), function(){
-            return self.exec(['best-server']).then(function(t){ setTimeout(function(){ location.reload(); }, 1500); return t; });
+            return self.exec(['best-server']).then(function(t){ return reread().then(function(){ return t; }); });
           }, out)
         ]),
         out
@@ -151,16 +161,15 @@ return lib.page({
               // regardless, wiping the only error text — a failed import was
               // indistinguishable from a successful one.
               if(r.code) return r.out+'\n'+_('Импорт не выполнен — серверы не изменены.');
-              return self.run(['restart']).then(function(rr){
-                return self.run(['update']).then(function(ru){
-                  // keep the failing restart's own output: the message below
-                  // sends the user to "вывод выше", which has to actually be there
-                  var txt=r.out+'\n'+(rr.code?rr.out+'\n':'')+ru.out;
-                  if(rr.code||ru.code)
-                    return txt+'\n'+_('Серверы импортированы, но применить не удалось — страницу не перезагружаю, разберитесь по выводу выше.');
-                  setTimeout(function(){ location.reload(); }, 2000);
-                  return txt+'\n'+_('Готово, обновляю страницу…');
-                });
+              return self.run(['reload']).then(function(rr){
+                // no `update` here: a subscription does not change the lists, and
+                // reload fetches the ones a fresh install does not have yet.
+                // Keep the failing reload's own output: the message below
+                // sends the user to "вывод выше", which has to actually be there
+                if(rr.code)
+                  return r.out+'\n'+rr.out+'\n'+_('Серверы импортированы, но применить не удалось — страницу не перезагружаю, разберитесь по выводу выше.');
+                setTimeout(function(){ location.reload(); }, 1500);
+                return r.out+'\n'+_('Готово, обновляю страницу…');
               });
             });
           }, subOut)
@@ -171,7 +180,7 @@ return lib.page({
       var page=E('div',{'class':'mk-page'},[ E('style',{},self.CSS), self.brandBar(_('серверы')),
         serverSection, subSection,
         E('h3',{style:'margin:18px 2px 6px'},_('Ручная настройка')),
-        E('div',{'class':'mk-hint',style:'margin:0 2px 8px'},_('Выбор активного сервера списком, авто-переключение и правка параметров серверов.')),
+        E('div',{'class':'mk-hint',style:'margin:0 2px 8px'},_('Выбор активного сервера списком и правка параметров серверов.')),
         formNode ]);
       setTimeout(function(){ self.colorPings(); }, 400);
       setTimeout(function(){ self.colorPings(); }, 1500);
