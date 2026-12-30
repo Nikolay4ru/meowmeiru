@@ -2,11 +2,20 @@
 'require view';
 'require form';
 'require uci';
+'require ui';
+'require dom';
 'require meownetvpn.lib as lib';
 
-var LISTS=['telegram','meta','twitter','discord','roblox','cloudflare','hetzner','digitalocean',
-  'youtube','tiktok','google_ai','google_play','hdrezka','russia_inside','russia_outside',
-  'anime','news','porn','geoblock','block','phasmophobia'];
+// the community lists the way people look for them
+var GROUPS=[
+  [_('Мессенджеры и соцсети'), ['telegram','meta','twitter','discord']],
+  [_('Видео'),                 ['youtube','tiktok','hdrezka','anime']],
+  [_('Google'),                ['google_ai','google_play']],
+  [_('Игры'),                  ['roblox','phasmophobia']],
+  [_('Заблокированные сайты'), ['russia_inside','geoblock','block','news','porn','russia_outside']],
+  [_('Сети хостингов целиком'),['cloudflare','hetzner','digitalocean']]
+];
+var LISTS=GROUPS.reduce(function(a,g){ return a.concat(g[1]); },[]);
 
 // Whatever lands in these lists is interpolated verbatim by update-lists.sh into
 // `server=/$d/…` and `nftset=/$d/…`, and dnsmasq is restarted without a --test.
@@ -23,6 +32,50 @@ function validDomain(sid, v){
   return RX_DOMAIN.test(v.toLowerCase()) ? true
     : _('Только домен вида example.com — латиницей, без схемы, порта, пути и пробелов');
 }
+function toList(v){ return (Array.isArray(v)?v:String(v==null?'':v).split(/\s+/)).filter(Boolean); }
+
+// All services at once with a tick on each: the stock multi-select showed one cut-off
+// line of twenty. A list this version does not know (set over SSH, or retired) gets
+// its own box, so saving the page never drops it silently.
+var CheckGrid=ui.AbstractElement.extend({
+  __init__: function(value, options){ this.value=toList(value); this.options=options||{}; },
+  render: function(){
+    var self=this, info=lib.LIST_INFO, known={};
+    LISTS.forEach(function(k){ known[k]=1; });
+    var rest=this.value.filter(function(k){ return !known[k]; });
+    var frame=E('div',{'id':this.options.id,'class':'mk-grid'});
+    GROUPS.concat(rest.length?[[_('Другие'),rest]]:[]).forEach(function(g){
+      frame.appendChild(E('h5',{},[g[0]]));
+      frame.appendChild(E('div',{'class':'mk-grid-in'}, g[1].map(function(k){
+        var i=info[k]||[k,''];
+        return E('label',{},[
+          E('input',{'type':'checkbox','value':k,'checked':self.value.indexOf(k)>=0?'':null,'disabled':self.options.disabled?'':null}),
+          E('span',{},[ i[0] ].concat(i[1]?[E('small',{},[i[1]])]:[])) ]);
+      })));
+    });
+    this.node=frame;
+    this.setChangeEvents(frame,'change');
+    dom.bindClassInstance(frame,this);
+    return frame;
+  },
+  // the stored order first: opening and saving the page must not look like a change
+  getValue: function(){
+    var on=Array.prototype.map.call(this.node.querySelectorAll('input:checked'),function(i){ return i.value; });
+    var kept=this.value.filter(function(k){ return on.indexOf(k)>=0; });
+    var v=kept.concat(on.filter(function(k){ return kept.indexOf(k)<0; }));
+    return v.length ? v : null;   // null removes the option; an empty list would stay in the config
+  },
+  setValue: function(v){
+    v=toList(v); this.node.querySelectorAll('input').forEach(function(i){ i.checked=v.indexOf(i.value)>=0; });
+  }
+});
+var ServiceList=form.Value.extend({
+  __name__: 'CBI.ServiceList',
+  renderWidget: function(section_id, option_index, cfgvalue){
+    return new CheckGrid(cfgvalue!=null?cfgvalue:this.default,
+      { id:this.cbid(section_id), disabled:(this.readonly!=null)?this.readonly:this.map.readonly }).render();
+  }
+});
 
 return lib.page({
   load: function(){ return this.loadBase(); },
@@ -30,48 +83,56 @@ return lib.page({
   render: function(){
     var self=this, m, s, o;
 
-    m=new form.Map('meownetvpn','',_('Что попадает в туннель. Группы отправляют конкретные списки через конкретный сервер; остальное идёт через активный сервер.'));
+    m=new form.Map('meownetvpn');
 
-    s=m.section(form.NamedSection,'settings','meownetvpn',_('Списки сообщества'));
+    s=m.section(form.NamedSection,'settings','meownetvpn',_('Сервисы через туннель'),
+      _('Отмеченное идёт через активный сервер, всё остальное — напрямую. Изменение списка не рвёт текущие соединения.'));
     s.anonymous=true; s.addremove=false;
-    o=s.option(form.MultiValue,'community_lists',_('Сервисы через туннель'),
-      _('Какие сервисы идут через VPN. Изменения применяются кнопкой «Сохранить и применить» (VPN перезапустится на несколько секунд).'));
-    o.display_size=16; LISTS.forEach(function(n){ o.value(n,self.listName(n)); }); o.rmempty=true;
-    o=s.option(form.Value,'routed_dns',_('DNS для маршрутизируемых доменов'),
-      _('Реальный DNS для разрешения доменов (идёт через туннель, в обход DPI/fake-IP).'));
-    o.datatype='ipaddr'; o.placeholder='8.8.8.8'; o.optional=true;
+    o=s.option(ServiceList,'community_lists'); o.rmempty=true;
 
-    s=m.section(form.GridSection,'group',_('Группы маршрутизации'),
-      _('Напр. YouTube → один сервер, Meta → другой. Каждая группа = свой туннель.'));
+    s=m.section(form.NamedSection,'user','policy',_('Свои правила'),
+      _('Домен действует вместе со всеми поддоменами. Исключения сильнее списков: такой сайт всегда открывается напрямую.'));
+    s.anonymous=true; s.addremove=false;
+    s.tab('routed',_('Через туннель'));
+    s.tab('excluded',_('Напрямую'));
+    o=s.taboption('routed',form.DynamicList,'domain',_('Домены')); o.placeholder='example.com';
+    o.validate=validDomain;
+    o=s.taboption('routed',form.DynamicList,'subnet',_('Подсети')); o.datatype='cidr4'; o.placeholder='203.0.113.0/24';
+    o=s.taboption('excluded',form.DynamicList,'exclude_domain',_('Домены')); o.placeholder='sberbank.ru';
+    o.validate=validDomain;
+    o=s.taboption('excluded',form.DynamicList,'exclude_subnet',_('Подсети')); o.datatype='cidr4'; o.placeholder='192.168.0.0/16';
+
+    s=m.section(form.GridSection,'group',_('Группы со своим сервером'),
+      _('Например, YouTube через один сервер, а Instagram через другой. У каждой группы свой туннель.'));
     s.addremove=true; s.anonymous=true; s.nodescriptions=true;
-    o=s.option(form.Flag,'enabled',_('Вкл')); o.default='1'; o.editable=true;
+    s.addbtntitle=_('Добавить группу');
+    s.modaltitle=function(sid){ return uci.get('meownetvpn',sid,'label')||_('Новая группа'); };
+    s.renderSectionPlaceholder=function(){ return E('em',{},[_('Групп нет: всё идёт через активный сервер')]); };
+    o=s.option(form.Flag,'enabled',_('Включена')); o.default='1'; o.editable=true;
     s.option(form.Value,'label',_('Название'));
-    o=s.option(form.DummyValue,'_srv',_('Сервер'));
-    o.cfgvalue=function(sid){
-      var v=uci.get('meownetvpn',sid,'server'); if(!v) return '—';
-      if(!Array.isArray(v)) v=String(v).split(/\s+/);
-      return v.filter(Boolean).map(function(n){ var sv=uci.get('meownetvpn',n); return (sv&&sv.label)?sv.label:n; }).join(', ');
+    o=s.option(form.DummyValue,'_srv',_('Серверы')); o.modalonly=false;
+    o.textvalue=function(sid){
+      var v=toList(uci.get('meownetvpn',sid,'server'));
+      return E('span',{},[ v.length ? v.map(function(n){ return self.shortName(uci.get('meownetvpn',n,'label')||n); }).join(', ') : '—' ]);
     };
-    o=s.option(form.MultiValue,'server',_('Серверы группы (failover)')); o.modalonly=true;
+    o=s.option(form.MultiValue,'server',_('Серверы'),_('Если первый не отвечает, группа перейдёт на следующий.')); o.modalonly=true;
     uci.sections('meownetvpn','server').forEach(function(sv){
       o.value(sv['.name'], self.srvLabel(sv['.name'], (sv.label||sv['.name'])));
     });
-    o=s.option(form.MultiValue,'community_lists',_('Списки')); o.display_size=10;
-    LISTS.forEach(function(n){ o.value(n,self.listName(n)); });
+    o=s.option(ServiceList,'community_lists',_('Сервисы'));
+    o.textvalue=function(sid){
+      var v=toList(uci.get('meownetvpn',sid,'community_lists'));
+      return E('span',{},[ v.length ? v.map(function(n){ return (lib.LIST_INFO[n]||[n])[0]; }).join(', ') : '—' ]);
+    };
 
-    s=m.section(form.NamedSection,'user','policy',_('Свои правила'));
+    s=m.section(form.NamedSection,'settings','meownetvpn',_('DNS'));
     s.anonymous=true; s.addremove=false;
-    s.tab('routed',_('Через туннель'));
-    s.tab('excluded',_('Исключения (напрямую)'));
-    o=s.taboption('routed',form.DynamicList,'domain',_('Домен')); o.placeholder='example.com';
-    o.validate=validDomain;
-    o=s.taboption('routed',form.DynamicList,'subnet',_('Подсеть (CIDR)')); o.datatype='cidr4'; o.placeholder='203.0.113.0/24';
-    o=s.taboption('excluded',form.DynamicList,'exclude_domain',_('Домен (всегда напрямую)')); o.placeholder='sberbank.ru';
-    o.validate=validDomain;
-    o=s.taboption('excluded',form.DynamicList,'exclude_subnet',_('Подсеть (всегда напрямую)')); o.datatype='cidr4'; o.placeholder='192.168.0.0/16';
+    o=s.option(form.Value,'routed_dns',_('DNS для сайтов из списков'),
+      _('Запросы к нему идут через туннель, поэтому провайдер не может подменить ответ.'));
+    o.datatype='ipaddr'; o.placeholder='8.8.8.8'; o.optional=true;
 
     return m.render().then(function(node){
-      return E('div',{'class':'mk-page'},[ E('style',{},self.CSS), self.brandBar(_('маршрутизация')), node ]);
+      return E('div',{'class':'mk-page'},[ E('style',{},[self.CSS]), self.brandBar(), node ]);
     });
   }
 });

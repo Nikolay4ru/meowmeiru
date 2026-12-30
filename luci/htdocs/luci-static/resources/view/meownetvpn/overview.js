@@ -11,13 +11,12 @@ return lib.page({
     var self=this;
     var out=E('div',{'class':'mk-out'});
 
-    // ---- hero: the four answers people open this page for — is it on, through
-    // which server, with which exit IP, how fast — instead of rows spread over
-    // five sections. Repainted by the 5 s ui-status tick (lib.paintHero).
+    // ---- state: is it on, through which server, with which exit IP, how fast.
+    // Repainted by the 5 s ui-status tick (lib.paintHero).
     var h=self._hero={
-      state:E('div',{'class':'mk-state'}), stateTxt:E('span',{},'…'),
-      server:E('b',{},'—'), exit:E('b',{},'…'), lat:E('span',{},'—'),
-      subnets:E('b',{},'—'), rx:E('b',{},'—'), tx:E('b',{},'—')
+      state:E('div',{'class':'mk-state'}), stateTxt:E('span',{},['…']),
+      server:E('span',{},['—']), addr:E('span',{},['—']), exit:E('span',{},['…']), lat:E('span',{},['—']),
+      subnets:E('span',{},['—'])
     };
     h.state.appendChild(E('i')); h.state.appendChild(h.stateTxt);
     var act=uci.get('meownetvpn','settings','active_server');
@@ -25,162 +24,113 @@ return lib.page({
     if(!Array.isArray(lists)) lists=String(lists).split(/\s+/).filter(Boolean);
     var setLat=function(ms, note){
       h.lat.innerHTML=''; h.lat.appendChild(self.latPill(ms,'rt'));
-      if(note) h.lat.appendChild(E('small',{style:'opacity:.55;margin-left:6px'},[note]));
+      if(note) h.lat.appendChild(E('small',{'class':'mk-dim'},['  '+note]));
     };
-    if(act && self.utMap[act] && self.utMap[act]!=='—') setLat(self.utMap[act], _('по последней проверке'));
+    var known=act && self.utMap[act] && self.utMap[act]!=='—';
+    if(known) setLat(self.utMap[act], _('по последней проверке'));
 
-    var kpi=function(label, node){ return E('div',{'class':'mk-kpi'},[E('span',{},label), node]); };
-    var heroPanel=self.panel(_('Состояние'), null, [
+    var statePanel=E('div',{'class':'cbi-section mk-panel'},[
       E('div',{'class':'mk-hero'},[
-        E('div',{'class':'mk-hero-main'},[
-          h.state,
-          E('div',{'class':'mk-kv'},[
-            E('span',{},_('Сервер')),    h.server,
-            E('span',{},_('IP выхода')), h.exit,
-            E('span',{},_('Задержка')),  h.lat
-          ]),
-          E('div',{'class':'mk-act'},[
-            self.mkBtn('test','cbi-button-action',_('Проверить связь'), function(){
-              return self.exec(['test']).then(function(t){
-                var mm=(t||'').match(/exit IP:\s*([0-9a-fA-F:.]+)/);
-                if(mm) h.exit.textContent=mm[1];
-                return self.exec(['ping']).then(function(p){
-                  var tv=self.parse(p).tunnel_rtt_ms; if(tv) setLat(tv, _('только что'));
-                  return t;
-                });
+        E('div',{'class':'mk-hero-main'},[ h.state, E('div',{'class':'mk-sub'},[ h.server ]) ]),
+        E('div',{'class':'mk-act'},[
+          self.mkBtn('test','cbi-button-action',_('Проверить связь'), function(){
+            return self.exec(['test']).then(function(t){
+              var mm=(t||'').match(/exit IP:\s*([0-9a-fA-F:.]+)/);
+              if(mm) h.exit.textContent=mm[1];
+              return self.exec(['ping']).then(function(p){
+                var tv=self.parse(p).tunnel_rtt_ms; if(tv) setLat(tv, _('только что'));
+                return t;
               });
-            }, out),
-            self.mkBtn('restart','cbi-button-neutral',_('Перезапустить'), function(){
-              if(!confirm(_('Перезапуск на несколько секунд оборвёт соединения через VPN у всех устройств. Продолжить?')))
-                return Promise.resolve(null);
-              return self.exec(['restart']);
-            }, out),
-            self.mkBtn('update','cbi-button-action',_('Обновить списки'), function(){ return self.exec(['update']); }, out),
-            self.mkBtn('start','cbi-button-positive',_('Запустить'), function(){ return self.exec(['start']); }, out),
-            self.mkBtn('stop','cbi-button-negative',_('Остановить'), function(){
-              if(!confirm(_('Остановить VPN? Весь трафик пойдёт напрямую.'))) return Promise.resolve(null);
-              return self.exec(['stop']);
-            }, out)
-          ])
-        ]),
-        E('div',{'class':'mk-kpis'},[
-          kpi(_('↓ Загрузка сейчас'), h.rx),
-          kpi(_('↑ Отдача сейчас'),   h.tx),
-          kpi(_('Подсетей в туннеле'), h.subnets),
-          kpi(_('Списков включено'),  E('b',{},[String(lists.length)]))
+            });
+          }, out),
+          self.mkBtn('restart','cbi-button-neutral',_('Перезапустить'), function(){
+            return self.confirmBox(_('Перезапустить туннель?'),
+              _('Соединения через туннель оборвутся на несколько секунд у всех устройств.'), _('Перезапустить'))
+              .then(function(yes){ return yes ? self.exec(['restart']) : null; });
+          }, out),
+          self.mkBtn('start','cbi-button-positive important',_('Запустить'), function(){
+            // switched off in the settings, a plain start would do nothing and say nothing
+            return self.exec(uci.get('meownetvpn','settings','enabled')==='0' ? ['bypass','on'] : ['start']);
+          }, out),
+          self.mkBtn('stop','cbi-button-negative',_('Остановить'), function(){
+            return self.confirmBox(_('Остановить туннель?'),
+              _('Весь трафик пойдёт напрямую, пока вы не запустите туннель снова.'), _('Остановить'), true)
+              .then(function(yes){ return yes ? self.exec(['stop']) : null; });
+          }, out)
         ])
       ]),
-      out
+      out,
+      E('table',{'class':'table mk-kv'},[
+        self.row(_('Внешний IP'), h.exit),
+        self.row(_('Задержка через сервер'), h.lat),
+        self.row(_('Адрес сервера'), h.addr),
+        self.row(_('Идёт через туннель'), E('span',{},[ _('сервисов: ')+lists.length+_(', подсетей: '), h.subnets,
+          '  ', E('a',{href:L.url('admin/services/meownetvpn/routing')},[_('настроить')]) ]))
+      ])
     ]);
 
-    // ---- health checks, one row per check (the worst drives the header badge)
-    self._checks=E('div',{'class':'mk-checks'});
-    var checksPanel=self.panel(_('Проверки'),
-      _('Каждый туннель проверяется отдельно; если что-то не так — рядом появится кнопка «Исправить».'),
-      [self._checks]);
-
     // ---- quick routing changes, applied without restarting the tunnels
-    var qaIn=E('input',{type:'text','class':'cbi-input-text',
-      placeholder:_('например youtube.com или ссылка целиком')});
+    var qaIn=E('input',{type:'text','class':'cbi-input-text','aria-label':_('Адрес сайта'),
+      placeholder:_('example.com или ссылка целиком')});
     var qaOut=E('div',{'class':'mk-out'});
     var qa=function(cmd){
       var v=(qaIn.value||'').trim();
-      if(!v) return Promise.resolve(_('Укажите сайт.'));
+      if(!v){ qaIn.focus(); return Promise.resolve(_('Укажите сайт.')); }
       return self.exec([cmd,v]).then(function(t){
         qaIn.value='';
         return Promise.all([self.hlth(), self.refreshStatus()]).then(function(){ return t; });
       });
     };
-    var quickPanel=self.panel(_('Сайт не работает?'),
-      _('Отправьте его через VPN или, наоборот, мимо. Применяется сразу, соединения других устройств не рвутся.'),
+    var bIn=self.mkBtn('qain','cbi-button-positive',_('Через туннель'), function(){ return qa('route-add'); }, qaOut);
+    qaIn.addEventListener('keydown',function(ev){ if(ev.key==='Enter'){ ev.preventDefault(); bIn.click(); } });
+    var quickPanel=self.panel(_('Сайт не открывается?'),
+      _('Отправьте его через туннель или, наоборот, напрямую. Применяется сразу, соединения других устройств не рвутся.'),
       [ E('div',{'class':'mk-qa'},[
-          qaIn,
-          self.mkBtn('qain','cbi-button-positive',_('Через VPN'), function(){ return qa('route-add'); }, qaOut),
+          qaIn, bIn,
           self.mkBtn('qaout','cbi-button-neutral',_('Напрямую'),  function(){ return qa('route-direct'); }, qaOut),
           self.mkBtn('qadel','cbi-button-remove',_('Убрать правило'), function(){ return qa('route-del'); }, qaOut)
         ]),
         qaOut ]);
 
-    // ---- traffic chart + latency history of the active server
-    self._svg=E('div',{}); self._leg=E('div',{'class':'mk-leg'});
-    self._pingsvg=E('div',{style:'margin-top:6px'});
-    var trafficPanel=self.panel(_('Трафик через VPN'), null, [
-      self._svg, self._leg,
-      E('div',{'class':'mk-hint',style:'margin:14px 0 2px'},_('Пинг до входа активного сервера (история, раз в 10 минут)')),
-      self._pingsvg
-    ]);
+    // ---- health checks: one line while all is well, the list when it is not
+    self._checks=E('div',{'class':'mk-checks'},[ E('div',{'class':'mk-hint'},[_('Проверяю…')]) ]);
+    var checksPanel=self.panel(_('Проверки'), null, [ self._checks ]);
 
-    // ---- per-tunnel cards (default + routing groups)
-    self._tuns=E('div',{'class':'mk-cards'});
-    var tunnelsPanel=self.panel(_('Туннели'), _('Внешний IP каждого туннеля: основного и групп маршрутизации.'), [
+    // ---- traffic chart + latency history of the active server
+    self._svg=E('div'); self._leg=E('div',{'class':'mk-leg'});
+    var trafficPanel=self.panel(_('Трафик через туннель'), null, [ self._svg, self._leg ]);
+    self._pingsvg=E('div'); self._pingleg=E('div',{'class':'mk-hint'});
+    var pingPanel=self.panel(_('Пинг до активного сервера'), null, [ self._pingsvg, self._pingleg ]);
+
+    // ---- one row per tunnel (default + routing groups)
+    self._tuns=E('div',{},[ E('div',{'class':'mk-hint'},[_('Загружаю…')]) ]);
+    var tunnelsPanel=self.panel(_('Туннели'), null, [
       self._tuns,
       E('div',{'class':'mk-act'},[
-        self.mkBtn('tunref','cbi-button-action',_('Обновить'), function(){ return self.loadTunnels(true); })
-      ])
-    ]);
-
-    // ---- quality: ping + speed test
-    self._q={ srtt:E('b',{},'—'), trtt:E('b',{},'—'), down:E('b',{},'—'), up:E('b',{},'—') };
-    var qualPanel=self.panel(_('Качество связи'),
-      _('«До входа» — пинг до первого сервера цепочки; «через VPN» — запрос в интернет по всему пути.'), [
-      E('div',{'class':'mk-kpis'},[
-        kpi(_('Пинг до входа, мс'),  self._q.srtt),
-        kpi(_('Через VPN, мс'),      self._q.trtt),
-        kpi(_('Загрузка, Мбит/с'),   self._q.down),
-        kpi(_('Отдача, Мбит/с'),     self._q.up)
-      ]),
-      E('div',{'class':'mk-act'},[
-        self.mkBtn('ping','cbi-button-action',_('Пинг'), function(){
-          return self.exec(['ping']).then(function(t){
-            var p=self.parse(t), sv=p.server_rtt_ms||'—', tv=p.tunnel_rtt_ms||'—';
-            self._q.srtt.textContent=sv; self._q.srtt.className=self.pingClass(sv,'net');
-            self._q.trtt.textContent=tv; self._q.trtt.className=self.pingClass(tv,'tun');
-            if(tv!=='—') setLat(tv, _('только что'));
-            return null;
-          });
-        }),
-        self.mkBtn('speed','cbi-button-action',_('Тест скорости'), function(){
-          self._q.down.textContent='…'; self._q.up.textContent='…';
-          return self.exec(['speedtest']).then(function(t){
-            var p=self.parse(t), sc=function(v){ v=parseFloat(v); return v>=20?'mk-up':(v>=5?'mk-warn':'mk-down'); };
-            self._q.down.textContent=p.down_mbps||'0'; self._q.down.className=sc(p.down_mbps);
-            self._q.up.textContent=p.up_mbps||'n/a'; self._q.up.className=sc(p.up_mbps);
-            return null;
-          });
-        })
+        self.mkBtn('tunref','cbi-button-action',_('Обновить'), function(){ return self.loadTunnels(true); }),
+        self.mkBtn('update','cbi-button-neutral',_('Скачать списки заново'), function(){ return self.exec(['update']); }, out)
       ])
     ]);
 
     var page=E('div',{'class':'mk-page'},[
-      E('style',{},self.CSS),
-      self.brandBar(_('обзор')),
-      heroPanel, checksPanel, quickPanel, trafficPanel, tunnelsPanel, qualPanel
+      E('style',{},[self.CSS]),
+      self.brandBar(),
+      statePanel, checksPanel, quickPanel, trafficPanel, pingPanel, tunnelsPanel
     ]);
 
-    // seed the cached ICMP ping of the active server
-    var am=act&&self.pingMap[act];
-    if(am && am!=='—'){ self._q.srtt.textContent=am; self._q.srtt.className=self.pingClass(am,'net'); }
-
-    self.buf=[];
-    (self._hist||'').split('\n').forEach(function(l){
-      var f=l.split(','); if(f.length>=3) self.buf.push({rx:+f[1]||0, tx:+f[2]||0});
-    });
-    self.buf=self.buf.slice(-self.MAXPTS);
-    self.drawChart();
+    self.seedTraffic();
 
     // see diagnostics.js: a cached lib.js must not blank the page
     self.hlth=function(){
       if(typeof self.loadHealth==='function') return self.loadHealth();
-      self._checks.innerHTML='<div class="mk-hint">'+
-        _('Обновите страницу с очисткой кэша (Ctrl+F5 / Cmd+Shift+R) — браузер держит старую версию интерфейса.')+'</div>';
+      self._checks.textContent=_('Обновите страницу с очисткой кэша (Ctrl+F5 / Cmd+Shift+R) — браузер держит старую версию интерфейса.');
       return Promise.resolve();
     };
     self.refreshStatus(); self.hlth(); self.loadTunnels(); self.drawPingChart();
     // no cached measurement for the active server: take one now (≈3 s, in the background)
-    if(!(act && self.utMap[act] && self.utMap[act]!=='—'))
+    if(!known)
       self.exec(['ping']).then(function(p){ var tv=self.parse(p).tunnel_rtt_ms; if(tv) setLat(tv, _('только что')); });
-    // one combined 5 s poll (ui-status carries the traffic rates too); the ping
-    // history only gains a point per pingall run
+    // one combined 5 s poll (ui-status carries the traffic rates too)
     poll.add(function(){
       return self.refreshStatus().then(function(s){
         if(s && s.rx_rate!=null) self.pushSample(s.rx_rate, s.tx_rate);

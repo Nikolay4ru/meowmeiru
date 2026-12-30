@@ -634,7 +634,12 @@ start_service() {
 	# rebuild), and on a cold start the only thing that shortens it is applying at
 	# once. It stays backgrounded because holding start_service open does not hold
 	# any packet back — it would only stall boot behind apply's lock.
-	( /etc/meownetvpn/update-lists.sh apply; log "started: $(tunnels | wc -l) tunnel(s)"
+	# The child must let go of fd 1000, procd's per-service lock: with one list
+	# unreachable the retries below held it for 150 s, and every stop, reload and
+	# status — a server switch in the panel included — queued behind them. (eval:
+	# only ash takes a four-digit fd, other shells refuse to parse the file.)
+	( [ ! -e /proc/self/fd/1000 ] || eval 'exec 1000>&-'
+	  /etc/meownetvpn/update-lists.sh apply; log "started: $(tunnels | wc -l) tunnel(s)"
 	  # Community lists are otherwise only fetched by the nightly cron, so a fresh
 	  # install (or a wiped overlay) ran for up to a day with just the hand-added
 	  # domains in the set: Telegram's apps connect to hardcoded IPs, never touch
@@ -646,7 +651,7 @@ start_service() {
 		/etc/meownetvpn/update-lists.sh download >/dev/null 2>&1
 		missing_lists || { log "initial list download done"; exit 0; }
 	  done
-	  log "initial list download failed — lists will retry on the nightly cron" ) &
+	  log "initial list download failed — lists will retry on the nightly cron" ) </dev/null >/dev/null 2>&1 &
 }
 
 # 0 = some enabled community list (default tunnel or any group) has no cached file

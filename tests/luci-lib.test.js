@@ -25,6 +25,7 @@ const UI_LOAD_OUTPUT = [
   '@@status', 'version: 3.4.0', 'service: running', 'xray:    up', 'tun2socks: up', ''
 ].join('\n');
 
+const UI_LOAD = { output: UI_LOAD_OUTPUT };
 const calls = [];
 let settings = {};
 
@@ -94,7 +95,7 @@ function loadLibrary() {
       exec: async (executable, args) => {
         assert.equal(executable, '/usr/bin/meownetvpn');
         calls.push(args.join(' '));
-        if (args[0] === 'ui-load') return { code: 0, stdout: UI_LOAD_OUTPUT };
+        if (args[0] === 'ui-load') return { code: 0, stdout: UI_LOAD.output };
         throw new Error(`Unexpected command: ${args.join(' ')}`);
       }
     },
@@ -165,12 +166,12 @@ test('URL-test helpers report measurements and failed servers', () => {
   assert.match(page.utText(), /Проверено/);
 });
 
-test('server labels prefer real VPN latency over entry ping', () => {
+test('server labels prefer real tunnel latency over entry ping', () => {
   const page = loadLibrary();
   page.parseUrltest(URLTEST_OUTPUT);
   page.pingMap = { srv1: '123' };
 
-  assert.equal(page.srvLabel('srv1', 'Reserve'), 'Reserve · 285ms');
+  assert.equal(page.srvLabel('srv1', 'Reserve'), 'Reserve · 285 мс');
 });
 
 test('latency pills render measured and failed states', () => {
@@ -195,7 +196,7 @@ test('panel helper renders a titled LuCI section', () => {
   assert.equal(panel.children.at(-1), content);
 });
 
-test('paintHero updates live VPN status and traffic', () => {
+test('paintHero updates live status and traffic', () => {
   const page = loadLibrary();
   page._hero = {
     state: element('div'),
@@ -209,7 +210,7 @@ test('paintHero updates live VPN status and traffic', () => {
   page.paintHero({ server: 'Reserve', subnets: '136', rx_rate: '2048', tx_rate: '1024' }, true, true, true);
 
   assert.equal(page._hero.state.className, 'mk-state mk-up');
-  assert.equal(page._hero.stateTxt.textContent, 'VPN подключён');
+  assert.equal(page._hero.stateTxt.textContent, 'Подключено');
   assert.equal(page._hero.server.textContent, 'Reserve');
   assert.equal(page._hero.subnets.textContent, '136');
   assert.equal(page._hero.rx.textContent, '2 КБ/с');
@@ -233,4 +234,28 @@ test('pollUrltest finishes and repaints completed measurements', async () => {
 
   assert.equal(page.utMeta.state, 'done');
   assert.match(state.textContent, /Проверено/);
+});
+
+// subscription panels put traffic and expiry into the label, separated by the same
+// character the CLI uses between its fields
+const PIPED = '🇫🇮 Финляндия-812138169|📊4.81TB|⏳10289D';
+
+test('labels containing the field separator do not shift the measurements', async () => {
+  const page = loadLibrary();
+  page.parseUrltest(`#ts=1796630400|state=done|done=1|total=1\nsrvf5|${PIPED}|240|`);
+
+  assert.equal(page.utMap.srvf5, '240');
+  assert.equal(page.utFailed('srvf5'), false);
+  assert.equal(page.shortName(PIPED), '🇫🇮 Финляндия-812138169');
+  assert.equal(page.srvLabel('srvf5', PIPED), '🇫🇮 Финляндия-812138169 · 240 мс');
+});
+
+test('ping cache lines with a piped label keep the ping, not a piece of the label', async () => {
+  const saved = UI_LOAD.output;
+  UI_LOAD.output = saved.replace('srv1|Reserve|entry|123', `srv1|${PIPED}|msk3.meownet.app|41|0`);
+  try {
+    const page = loadLibrary();
+    await page.loadBase();
+    assert.equal(page.pingMap.srv1, '41');
+  } finally { UI_LOAD.output = saved; }
 });

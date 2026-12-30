@@ -104,4 +104,16 @@ uci set meownetvpn.settings.server_mode=fast
 rc reload_service
 grep -q auto-best "$SB/etc/crontabs/root" || fail "auto-best is not scheduled in mode fast"
 
+# procd holds its per-service lock on fd 1000 and a background child inherits it: the
+# list download retries must not keep every later stop, reload and status waiting
+# (bash: the test shell may be dash, which has no four-digit descriptors)
+mock etc/meownetvpn/update-lists.sh <<'M'
+[ -e /proc/$$/fd/1000 ] && echo "$1" >> "$SB/held"
+echo "$1" >> "$SB/lists.log"
+M
+uci set meownetvpn.settings.community_lists="discord unreachable"
+bash -c 'exec 1000>"$SB/lock"; . "$SB/rc"' rc start_service >/dev/null 2>&1 || fail "start with an unreachable list failed"
+grep -q download "$SB/lists.log" || fail "a missing list is not fetched after start"
+[ ! -e "$SB/held" ] || fail "the background list download keeps the procd lock"
+
 echo 'PASS: reload leaves unchanged tunnels running.'

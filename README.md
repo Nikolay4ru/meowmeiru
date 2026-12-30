@@ -32,7 +32,7 @@ nftables set  ──fwmark──►  ip rule ──►  table ──►  tun (mt
 Verify the detached installer signature before executing anything. Compare the fingerprint printed by `usign -F` with the independently published release fingerprint `56f9d8905d7e3cd1`.
 
 ```sh
-BASE="https://raw.githubusercontent.com/Nikolay4ru/meowmeiru/v3.4.0"
+BASE="https://raw.githubusercontent.com/Nikolay4ru/meowmeiru/v3.5.0"
 cat > /tmp/meownetvpn-public.key <<'EOF'
 untrusted comment: meownetvpn release signing 2026
 RWRW+diQXX480SeQ4RIK+GseCDuSLFyBJ/AkFvSMLGBrXsDKVvvmmMc+
@@ -70,7 +70,7 @@ Or edit `/etc/config/meownetvpn` (uci) and `meownetvpn restart`.
 
 OpenWrt 22.03+ (nftables/fw4), `dnsmasq-full`, `kmod-tun`, `usign`, `sha256sum`, `flock`, and `mktemp`. The installer pulls the networking dependencies automatically.
 
-The signed 3.4.0 release includes reviewed Xray and hev-socks5-tunnel binaries for **arm64**, including Cudy WR3000S v1. Other architectures fail closed until reviewed binaries and signed hashes are added; verification is never skipped.
+The signed 3.5.0 release includes reviewed Xray and hev-socks5-tunnel binaries for **arm64**, including Cudy WR3000S v1. Other architectures fail closed until reviewed binaries and signed hashes are added; verification is never skipped.
 
 ## Release security
 

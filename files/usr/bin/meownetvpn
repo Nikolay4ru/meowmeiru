@@ -180,7 +180,7 @@ ui_status() {
 	echo "$now $rx $tx" > "$pf"
 	dt=$((now-pt)); [ "$dt" -lt 1 ] && dt=1
 	rrate=0; trate=0
-	if [ "$pt" -gt 0 ] && [ "$rx" -ge "$prx" ]; then rrate=$(((rx-prx)/dt)); trate=$(((tx-ptx)/dt)); fi
+	if [ "$pt" -gt 0 ] && [ "$rx" -ge "$prx" ] && [ "$tx" -ge "$ptx" ]; then rrate=$(((rx-prx)/dt)); trate=$(((tx-ptx)/dt)); fi
 	sv=$(active_server)
 	svc=stopped
 	ubus -S call service list '{"name":"meownetvpn"}' 2>/dev/null | grep -q '"running":true' && svc=running
@@ -345,7 +345,7 @@ case "$1" in
 		for n in $(uci -q get $CONF.settings.community_lists); do
 			ls /etc/meownetvpn/lists/"$n".*.lst >/dev/null 2>&1 || nolist="$nolist $n"
 		done
-		if [ -n "$nolist" ]; then emit lists bad "Списки не скачаны:$nolist — этот трафик идёт мимо VPN" "update"
+		if [ -n "$nolist" ]; then emit lists bad "Списки не скачаны:$nolist — этот трафик идёт мимо туннеля" "update"
 		elif [ "$old" -gt 14 ]; then emit lists warn "Списки не обновлялись $old дн." "update"
 		elif [ "$old" -eq 0 ]; then emit lists ok "Списки обновлены сегодня"
 		else emit lists ok "Списки обновлялись $old дн. назад"; fi
@@ -817,7 +817,7 @@ case "$1" in
 		# is kept, the next check asks again. A dead server is left at once.
 		if [ "$AUTO" = 1 ] && [ -n "$cms" ] && busy_udp 2>/dev/null; then
 			logger -t meownetvpn "best-server: $(srv_get "$bs" label) is faster, but a game or a call is using the tunnel — staying"
-			echo "через VPN идёт игра или звонок — сервер не меняем"; exit 0
+			echo "через туннель идёт игра или звонок — сервер не меняем"; exit 0
 		fi
 		# here: a person asked, or the win held twice, or the current server passes
 		# no traffic at all (then there is nothing to wait for)
@@ -1071,7 +1071,7 @@ case "$1" in
 		echo "$now $rx $tx" > "$pf"
 		dt=$((now-pt)); [ "$dt" -lt 1 ] && dt=1
 		rrate=0; trate=0
-		if [ "$pt" -gt 0 ] && [ "$rx" -ge "$prx" ]; then rrate=$(((rx-prx)/dt)); trate=$(((tx-ptx)/dt)); fi
+		if [ "$pt" -gt 0 ] && [ "$rx" -ge "$prx" ] && [ "$tx" -ge "$ptx" ]; then rrate=$(((rx-prx)/dt)); trate=$(((tx-ptx)/dt)); fi
 		echo "rx_bytes: $rx"; echo "tx_bytes: $tx"
 		echo "rx_rate: $rrate"; echo "tx_rate: $trate"
 		;;
@@ -1144,6 +1144,11 @@ case "$1" in
 			use)
 				[ -n "$3" ] || { echo "usage: meownetvpn server use <name>"; exit 1; }
 				[ "$(uci -q get $CONF.$3)" = "server" ] || { echo "no such server: $3"; exit 1; }
+				# the init script skips a server it cannot dial, so switching to one
+				# would silently leave the main tunnel down
+				for f in address port uuid; do
+					[ -n "$(uci -q get "$CONF.$3.$f")" ] || { echo "у сервера не заполнено поле «$f» — активный сервер не изменён"; exit 1; }
+				done
 				uci set $CONF.settings.active_server="$3"; uci commit $CONF
 				echo "active server -> $3; run: meownetvpn reload" ;;
 			*) echo "usage: meownetvpn server [list|add|del <name>|use <name>]" ;;

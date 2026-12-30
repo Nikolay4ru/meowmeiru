@@ -1,6 +1,6 @@
 {
 	"admin/services/meownetvpn": {
-		"title": "meownetvpn",
+		"title": "MeowNet",
 		"order": 60,
 		"action": { "type": "firstchild" },
 		"depends": {

@@ -10,28 +10,52 @@ return lib.page({
 
   render: function(){
     var self=this, m, s, o;
+    var active=function(){ return uci.get('meownetvpn','settings','active_server'); };
+    var out=E('div',{'class':'mk-out'}), utState=E('div',{'class':'mk-hint'},[self.utText()]);
 
-    m=new form.Map('meownetvpn','',_('Активный сервер пропускает весь трафик, не попавший в группу. Когда модуль может сменить сервер сам, задаётся в «Настройках», пункт «Смена сервера».'));
+    // the active server changed on the router: re-read it and repaint in place
+    var reread=function(){
+      uci.unload('meownetvpn');
+      return self.loadBase().then(function(){ utState.textContent=self.utText(); return m.render(); })
+        .then(function(){ return self.refreshStatus(); });
+    };
+    var pick=function(sid, name){
+      return self.confirmBox(_('Перейти на «%s»?').format(name),
+        _('Внешний IP сменится: игры и звонки через основной туннель оборвутся. Группы со своим сервером это не затронет.'), _('Перейти'))
+        .then(function(yes){
+          if(!yes) return;
+          out.style.display='none';
+          return self.run(['server','use',sid]).then(function(r){ return r.code ? r : self.run(['reload']); })
+            .then(function(r){
+              if(r.code){ out.style.display='block'; out.textContent=r.out; }
+              return reread(); });
+        });
+    };
 
-    s=m.section(form.NamedSection,'settings','meownetvpn',_('Подключение'));
-    s.anonymous=true; s.addremove=false;
-    o=s.option(form.Flag,'enabled',_('Включено')); o.rmempty=false;
-    o=s.option(form.ListValue,'active_server',_('Активный сервер'),
-      _('Какой сервер пропускает трафик. Учётные данные задаются в таблице «Серверы» ниже.'));
-    uci.sections('meownetvpn','server').forEach(function(sv){
-      o.value(sv['.name'], self.srvLabel(sv['.name'], (sv.label||sv['.name'])));
-    });
+    m=new form.Map('meownetvpn');
 
+    // ---- one table: what each server is, how fast it really is, one click to switch
     s=m.section(form.GridSection,'server',_('Серверы'),
-      _('Активный выбирается выше. «Через сервер» — реальная задержка, проверяется кнопкой «Проверить серверы» ниже.'));
-    s.addremove=true; s.anonymous=true; s.sortable=false;
-    s.option(form.Value,'label',_('Метка'));
-    s.option(form.Value,'address',_('Адрес')).datatype='host';
-    s.option(form.Value,'port',_('Порт')).datatype='port';
-    o=s.option(form.DummyValue,'_rt',_('Через сервер, мс'));
-    o.cfgvalue=function(sid){ return self.utCell(sid); };
-    o=s.option(form.DummyValue,'_ping',_('До входа, мс'));
-    o.cfgvalue=function(sid){ var ms=self.pingMap[sid]; return (ms&&ms!=='—')?ms:'—'; };
+      _('Через активный сервер идёт весь трафик туннеля, кроме групп со своим сервером. «Через сервер» — время запроса в интернет по всему пути, «До входа» — пинг до первого узла; у серверов с общим входом он одинаковый.'));
+    s.addremove=true; s.anonymous=true; s.sortable=false; s.nodescriptions=true;
+    s.addbtntitle=_('Добавить вручную');
+    s.modaltitle=function(sid){ return self.shortName(uci.get('meownetvpn',sid,'label'))||_('Новый сервер'); };
+    o=s.option(form.Value,'label',_('Название'));
+    o.textvalue=function(sid){
+      var n=self.labelNode(uci.get('meownetvpn',sid,'label')||sid);
+      if(sid===active()) n.insertBefore(E('span',{'class':'label success',style:'margin:0 0 0 6px'},[_('активный')]), n.childNodes[1]||null);
+      return n;
+    };
+    o=s.option(form.Value,'address',_('Адрес')); o.datatype='host';
+    o.textvalue=function(sid){
+      var a=uci.get('meownetvpn',sid,'address')||'—', p=uci.get('meownetvpn',sid,'port');
+      return E('span',{style:'word-break:break-word'},[a+(p?':'+p:'')]);
+    };
+    o=s.option(form.Value,'port',_('Порт')); o.datatype='port'; o.modalonly=true;
+    o=s.option(form.DummyValue,'_rt',_('Через сервер')); o.modalonly=false;
+    o.textvalue=function(sid){ return self.latCell(sid,'rt'); };
+    o=s.option(form.DummyValue,'_ping',_('До входа')); o.modalonly=false;
+    o.textvalue=function(sid){ return self.latCell(sid,'net'); };
     o=s.option(form.Value,'uuid',_('UUID')); o.modalonly=true;
     o=s.option(form.ListValue,'network',_('Транспорт'));
     o.value('xhttp','XHTTP'); o.value('ws','WebSocket'); o.value('grpc','gRPC');
@@ -57,136 +81,110 @@ return lib.page({
     o=s.option(form.Value,'flow',_('Flow'));
     o.placeholder=_('пусто для XHTTP'); o.modalonly=true;
     // Handed out by the panel as a JSON blob (xPaddingBytes and the like) and
-    // passed to Xray verbatim. Read-only here on purpose: it is not a field to
-    // compose by hand, and a malformed object is silently dropped by the config
-    // writer rather than breaking the tunnel.
+    // passed to Xray verbatim; a malformed object is silently dropped by the
+    // config writer rather than breaking the tunnel.
     o=s.option(form.Value,'extra',_('Доп. параметры транспорта'));
     o.placeholder='{"xPaddingBytes":"100-1000"}'; o.modalonly=true;
 
-    return m.render().then(function(formNode){
-      var out=E('div',{'class':'mk-out'});
+    s.renderRowActions=function(sid){
+      var td=this.super('renderRowActions',[sid,_('Изменить')]);
+      // the row's main action is switching, not editing
+      var ed=td.querySelector('.cbi-button-edit'); if(ed) ed.className='btn cbi-button cbi-button-neutral';
+      if(sid!==active()) td.lastElementChild.insertBefore(E('button',{'class':'btn cbi-button cbi-button-action',
+        title:_('Сделать этот сервер активным'),
+        click:ui.createHandlerFn(self,function(){ return pick(sid, self.shortName(uci.get('meownetvpn',sid,'label'))||sid); })
+      },[_('Выбрать')]), td.lastElementChild.firstChild);
+      return td;
+    };
 
-      // ---- server cards: what each server is, how fast it really is, one click to
-      // make it active — instead of a dropdown + «Сохранить и применить» far below
-      var act=uci.get('meownetvpn','settings','active_server');
-      var cards=E('div',{'class':'mk-srvs'});
-      // the active server changed on the router: re-read it and repaint in place
-      var reread=function(){
-        uci.unload('meownetvpn');
-        return self.loadBase().then(function(){
-          act=uci.get('meownetvpn','settings','active_server');
-          self.paintCards();
-          return m.render();
-        }).then(function(){ self.colorPings(); return self.refreshStatus(); });
-      };
-      self.paintCards=function(){
-        cards.innerHTML='';
-        var list=uci.sections('meownetvpn','server').slice();
-        list.sort(function(a,b){ return (b['.name']===act)-(a['.name']===act); });
-        list.forEach(function(sv){
-          var sid=sv['.name'], on=(sid===act);
-          var a=E('div',{'class':'mk-srv-a'});
-          if(on) a.appendChild(E('span',{'class':'mk-badge ok'},_('● активный')));
-          else a.appendChild(E('button',{'class':'cbi-button cbi-button-action',
-            click: ui.createHandlerFn(self,function(){
-              if(!confirm(_('Переключиться на «%s»? Внешний IP сменится: игры и звонки через основной туннель оборвутся. Группы со своим сервером не затронет.').format(sv.label||sid)))
-                return Promise.resolve();
-              return self.run(['server','use',sid]).then(function(r){
-                  return r.code ? r : self.run(['reload']); })
-                .then(function(r){
-                  if(r.code){ out.style.display='block'; out.textContent=r.out; }
-                  return reread(); });
-            })}, _('Сделать активным')));
-          cards.appendChild(E('div',{'class':'mk-srv'+(on?' active':'')},[
-            E('div',{'class':'mk-srv-h'},[ E('b',{},[sv.label||sid]) ]),
-            E('div',{'class':'mk-srv-m'},[ (self.utMeta.state==='running' && self.utMap[sid]==null)
-              ? E('span',{'class':'mk-pill'},_('через сервер: проверяю…'))
-              : self.latPill(self.utMap[sid],'rt',_('через сервер '),self.utFailed(sid)) ]),
-            E('div',{'class':'mk-srv-m'},[ self.latPill(self.pingMap[sid],'net',_('до входа ')),
-              E('small',{},[(sv.address||'')]) ]),
-            a
-          ]));
-        });
-        if(!cards.children.length) cards.appendChild(E('div',{'class':'mk-hint'},_('Серверов нет — импортируйте подписку ниже.')));
-      };
-      self.paintCards();
+    // The measuring buttons belong to the table, so they are part of the section and
+    // survive every re-render of the form. A subscription's servers are the usual
+    // way in; adding by hand stays as the stock button below the table.
+    var tools=E('div',{},[
+      E('div',{'class':'mk-act',style:'margin:0 0 9px'},[
+        // the real path, one server at a time, with progress
+        self.mkBtn('urltest','cbi-button-action important',_('Проверить серверы'), function(){
+          return self.run(['urltest','start']).then(function(){ return self.pollUrltest(utState); });
+        }),
+        self.mkBtn('bestsrv','cbi-button-action',_('Выбрать самый быстрый'), function(){
+          return self.confirmBox(_('Выбрать самый быстрый сервер?'),
+            _('Модуль проверит серверы и перейдёт на лучший. Если он сменится, сменится и внешний IP: игры и звонки оборвутся.'), _('Выбрать'))
+            .then(function(yes){ return yes ? self.exec(['best-server']).then(function(t){ return reread().then(function(){ return t; }); }) : null; });
+        }, out),
+        self.mkBtn('pingall','cbi-button-neutral',_('Пинг до входа'), function(){
+          return self.exec(['pingall']).then(function(){ return self.loadBase(); })
+            .then(function(){ self.paintLatency(); return null; });
+        })
+      ]),
+      utState, out
+    ]);
+    s.renderContents=function(){
+      var el=this.super('renderContents',Array.prototype.slice.call(arguments));
+      el.insertBefore(tools, el.querySelector('.table')||null);
+      return el;
+    };
 
-      var utState=E('div',{'class':'mk-hint'},self.utText());
-      var serverSection=self.panel(_('Серверы'), null, [
-        utState,
-        cards,
-        E('div',{'class':'mk-act'},[
-          // the real path, one server at a time, with progress: the old ICMP button
-          // finished silently after ~15 s and measured the shared entry, so nobody
-          // could tell whether — or what — it had updated
-          self.mkBtn('urltest','cbi-button-action',_('Проверить серверы'), function(){
-            return self.run(['urltest','start']).then(function(){ return self.pollUrltest(utState); });
-          }),
-          self.mkBtn('pingall','cbi-button',_('Пинг до входа'), function(){
-            // repaint in place: location.reload() cost seconds of white screen on A53
-            return self.exec(['pingall']).then(function(){
-              return self.loadBase().then(function(){ self.colorPings(); return null; });
-            });
-          }),
-          self.mkBtn('bestsrv','cbi-button-positive',_('Выбрать лучший сейчас'), function(){
-            return self.exec(['best-server']).then(function(t){ return reread().then(function(){ return t; }); });
-          }, out)
-        ]),
-        out
-      ]);
-
-      // subscription import
-      var subInput=E('input',{type:'text','class':'cbi-input-text',
-        style:'flex:1;min-width:260px',placeholder:'https://…/sub/…',
-        value: uci.get('meownetvpn','settings','sub_url')||''});
-      var subOut=E('div',{'class':'mk-out'});
-      var subSection=self.panel(_('Подписка'),
-        _('Ссылка на подписку: Clash YAML или список vless:// (в том числе base64). «Импортировать» обновит список серверов; ссылка запоминается, авто-обновление — в «Настройках».'), [
-        E('div',{'class':'mk-act'},[
-          subInput,
-          self.mkBtn('subimport','cbi-button-action',_('Импортировать'), function(){
-            var url=(subInput.value||'').trim();
-            if(!url) return Promise.resolve(_('Укажи ссылку на подписку.'));
-            // Import rewrites the server list: whatever the subscription no
-            // longer offers is deleted together with its username/password.
-            // /etc/config/meownetvpn is 0600 and is backed up nowhere, and this
-            // used to happen on one click with no question asked.
-            var n=(uci.sections('meownetvpn','server')||[]).length;
-            if(!confirm(_('Импорт заменит список серверов содержимым подписки (сейчас серверов: %d). Серверы, которых нет в подписке, будут удалены. Продолжить?').format(n)))
-              return Promise.resolve(_('Отменено.'));
+    // ---- subscription
+    s=m.section(form.NamedSection,'settings','meownetvpn',_('Подписка'));
+    s.anonymous=true; s.addremove=false;
+    var sub=s.option(form.Value,'sub_url',_('Ссылка на подписку'),
+      _('Clash YAML или список vless:// (можно в base64).'));
+    sub.optional=true; sub.placeholder='https://…/sub/…';
+    var subOut=E('div',{'class':'mk-out'});
+    var subRow=E('div',{},[
+      self.mkBtn('subimport','cbi-button-action',_('Загрузить серверы'), function(){
+        var url=String(sub.formvalue('settings')||'').trim();
+        if(!url) return Promise.resolve(_('Укажите ссылку на подписку.'));
+        // Import rewrites the server list: whatever the subscription no longer
+        // offers is deleted together with its credentials, and the config is
+        // backed up nowhere — so this never happens on one click.
+        var n=(uci.sections('meownetvpn','server')||[]).length;
+        return self.confirmBox(_('Загрузить серверы из подписки?'),
+          _('Список серверов заменится содержимым подписки (сейчас серверов: %d). Серверы, которых в ней нет, будут удалены.').format(n), _('Загрузить'))
+          .then(function(yes){
+            if(!yes) return null;
             return self.run(['sub',url]).then(function(r){
-              // `sub` validates the download AND the parse before it touches
-              // uci, so a non-zero code means the config was not modified. The
-              // code used to be discarded and the page reloaded 2 s later
-              // regardless, wiping the only error text — a failed import was
-              // indistinguishable from a successful one.
-              if(r.code) return r.out+'\n'+_('Импорт не выполнен — серверы не изменены.');
+              // `sub` validates the download AND the parse before it touches uci,
+              // so a non-zero code means the config was not modified
+              if(r.code) return r.out+'\n'+_('Не получилось — серверы не изменены.');
               return self.run(['reload']).then(function(rr){
-                // no `update` here: a subscription does not change the lists, and
-                // reload fetches the ones a fresh install does not have yet.
-                // Keep the failing reload's own output: the message below
-                // sends the user to "вывод выше", which has to actually be there
                 if(rr.code)
-                  return r.out+'\n'+rr.out+'\n'+_('Серверы импортированы, но применить не удалось — страницу не перезагружаю, разберитесь по выводу выше.');
+                  return r.out+'\n'+rr.out+'\n'+_('Серверы загружены, но применить их не удалось. Причина — в выводе выше.');
                 setTimeout(function(){ location.reload(); }, 1500);
                 return r.out+'\n'+_('Готово, обновляю страницу…');
               });
             });
-          }, subOut)
-        ]),
-        subOut
-      ]);
+          });
+      }, subOut),
+      subOut
+    ]);
+    o=s.option(form.DummyValue,'_import',' ');
+    o.renderWidget=function(){ return subRow; };
+    o=s.option(form.Flag,'sub_auto',_('Обновлять каждый день'),
+      _('Раз в сутки скачивать подписку заново: появятся новые серверы и обновятся адреса.'));
+    // only offer the switch once there is something to refresh; retain keeps an
+    // already-enabled flag when this page is saved with no URL yet — without it
+    // the first save would silently drop sub_auto='1'
+    o.depends('sub_url', /.+/); o.retain=true;
 
-      var page=E('div',{'class':'mk-page'},[ E('style',{},self.CSS), self.brandBar(_('серверы')),
-        serverSection, subSection,
-        E('h3',{style:'margin:18px 2px 6px'},_('Ручная настройка')),
-        E('div',{'class':'mk-hint',style:'margin:0 2px 8px'},_('Выбор активного сервера списком и правка параметров серверов.')),
-        formNode ]);
-      setTimeout(function(){ self.colorPings(); }, 400);
-      setTimeout(function(){ self.colorPings(); }, 1500);
+    // ---- who may change the server
+    s=m.section(form.NamedSection,'settings','meownetvpn',_('Смена сервера'),
+      _('Когда модуль может сам перейти на другой сервер. При переходе меняется внешний IP, и игра разрывает сессию.'));
+    s.anonymous=true; s.addremove=false;
+    o=s.option(form.ListValue,'server_mode',_('Автоматический переход'),
+      _('Серверы «Автоматический канал» и «Резервный канал» выбирают страну на стороне сервиса, и IP может смениться при любой настройке. Для игр выберите сервер с конкретной страной.'));
+    o.widget='radio'; o.orientation='vertical';
+    o.value('fixed',_('Не менять: если сервер упал, ждать его. Для игр'));
+    o.value('stable',_('Только если сервер не работает: переход на сервер, который ответил'));
+    o.value('fast',_('Искать быстрее: раз в час сравнивать задержку, во время игр и звонков не переходить'));
+    o.rmempty=false;
+    // routers without the option yet show what their old switches add up to
+    o.load=function(){ return self.serverMode(); };
+
+    return m.render().then(function(formNode){
       // a run started elsewhere (another tab, the CLI) is still in progress: follow it
       if(self.utMeta.state==='running') self.pollUrltest(utState);
-      return page;
+      return E('div',{'class':'mk-page'},[ E('style',{},[self.CSS]), self.brandBar(), formNode ]);
     });
   }
 });

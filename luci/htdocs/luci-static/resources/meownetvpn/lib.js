@@ -13,7 +13,7 @@ document.addEventListener('visibilitychange', function(){
 });
 
 /*
- * Shared helpers for the meownetvpn (meownetvpn) multi-page LuCI app.
+ * Shared helpers for the meownetvpn multi-page LuCI app.
  * Returned as a `baseclass` subclass (so `require` hands back the class, not an
  * auto-instantiated view) with a static `page()` that builds a view carrying all
  * these helpers. Each page does:
@@ -36,120 +36,130 @@ var RX_COL = 'var(--mk-rx)', TX_COL = 'var(--mk-tx)';
 var FIXES = { 'bypass on':1, 'restart':1, 'update':1 };
 
 var CSS = `
-/* Palette lives in variables so the dark themes (Argon/Material) get colours
-   that actually pass contrast — the old hard-coded hexes sat at ~3:1 on black. */
+/* The look is the theme's own: sections, tables, buttons, labels and inputs are the
+   stock LuCI classes, so the pages follow Bootstrap, its dark mode and other themes.
+   Only what LuCI has no class for is described here, all of it under .mk-page or
+   with the mk- prefix. The state colours are picked for text contrast (4.5:1). */
 :root{
-  --mk-ok:#16a34a; --mk-warn:#b45309; --mk-bad:#dc2626;
-  --mk-rx:#16a34a; --mk-tx:#2563eb;
-  --mk-line:rgba(127,127,127,.28); --mk-soft:rgba(127,127,127,.07);
+  --mk-ok:#1a7f37; --mk-warn:#9a5b00; --mk-bad:#c62828; --mk-rx:#1976d2; --mk-tx:#eb6834;
+  --mk-line:var(--border-color-medium,rgba(127,127,127,.28));
+  --mk-soft:var(--background-color-medium,rgba(127,127,127,.07));
+  --mk-face:var(--background-color-high,Canvas);
 }
+:root[data-darkmode="true"]{ --mk-ok:#4cc38a; --mk-warn:#e5b53a; --mk-bad:#f2867f; --mk-rx:#3987e5; --mk-tx:#d95926; }
 @media (prefers-color-scheme: dark){
-  :root{ --mk-ok:#4ade80; --mk-warn:#fbbf24; --mk-bad:#f87171;
-         --mk-rx:#4ade80; --mk-tx:#60a5fa; }
+  :root:not([data-darkmode]){ --mk-ok:#4cc38a; --mk-warn:#e5b53a; --mk-bad:#f2867f; --mk-rx:#3987e5; --mk-tx:#d95926; }
 }
-.mk-chart{display:block;width:100%;height:130px;border:1px solid var(--mk-line);border-radius:3px;
-          background:var(--mk-soft)}
-.mk-act{margin:10px 0 0;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.mk-leg{display:flex;gap:22px;flex-wrap:wrap;margin-top:8px;font-size:12px}
-.mk-leg span{display:inline-flex;align-items:center;gap:7px}
-.mk-leg i{width:12px;height:12px;border-radius:2px;display:inline-block;flex:0 0 auto}
-.mk-leg b{font-weight:600}
-.mk-out{white-space:pre-wrap;font-family:monospace;font-size:12px;background:rgba(127,127,127,.1);
-        padding:10px 12px;border-radius:4px;margin-top:10px;max-height:200px;overflow:auto;display:none}
 .mk-up{color:var(--mk-ok);font-weight:bold}
-.mk-down{color:var(--mk-bad);font-weight:bold}
 .mk-warn{color:var(--mk-warn);font-weight:bold}
-.mk-st td{padding:5px 8px}
-.mk-badge{font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px;line-height:1;white-space:nowrap;
-          border:1px solid transparent}
-.mk-badge.ok{color:var(--mk-ok);background:rgba(22,163,74,.12);border-color:rgba(22,163,74,.35)}
-.mk-badge.warn{color:var(--mk-warn);background:rgba(217,119,6,.12);border-color:rgba(217,119,6,.35)}
-.mk-badge.bad{color:var(--mk-bad);background:rgba(220,38,38,.12);border-color:rgba(220,38,38,.35)}
-.mk-cards{display:flex;gap:10px;flex-wrap:wrap}
-.mk-card{flex:1 1 210px;min-width:210px;border:1px solid var(--mk-line);border-radius:8px;
-         padding:10px 12px;background:var(--mk-soft)}
-.mk-card-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
-.mk-card-h b{font-size:13px;font-weight:700}
-.mk-card-r{display:flex;justify-content:space-between;font-size:12px;padding:2px 0;gap:10px}
-.mk-card-r>span{opacity:.6;white-space:nowrap}
-.mk-card-r>b{font-weight:600;text-align:right;word-break:break-all}
-.mk-hint{font-size:12px;opacity:.75;margin-bottom:8px}
-/* health checks — one row per check, worst one drives the header badge */
-.mk-checks{display:flex;flex-direction:column;gap:4px;margin-top:2px}
-.mk-chk{display:flex;align-items:center;gap:10px;padding:8px 11px;border-radius:6px;
-        background:var(--mk-soft);border:1px solid var(--mk-line);font-size:13px}
-.mk-chk i{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
-.mk-chk.ok i{background:var(--mk-ok)}
-.mk-chk.warn i{background:var(--mk-warn)}
-.mk-chk.bad i{background:var(--mk-bad)}
-.mk-chk.na i{background:rgba(127,127,127,.5)}
-.mk-chk>span{flex:1 1 auto}
-.mk-chk button{margin-left:auto;flex:0 0 auto}
-.mk-ev{font-size:12px}
-.mk-ev td{padding:4px 8px;vertical-align:top}
-.mk-ev .t{white-space:nowrap;opacity:.6}
-.mk-ev .s-bad{color:var(--mk-bad);font-weight:600}
-.mk-ev .s-warn{color:var(--mk-warn);font-weight:600}
+.mk-down{color:var(--mk-bad);font-weight:bold}
+.mk-dim{opacity:.65;font-weight:normal}
+.mk-hint{font-size:13px;line-height:18px;opacity:.75;margin:0 0 9px}
+.mk-page .cbi-section.mk-panel{margin:0 0 24px}
+.mk-page .table{margin-bottom:9px}
+/* header */
+.mk-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 9px}
+.mk-head h2{margin:0}
+.mk-head .mk-ver{opacity:.65}
+.mk-badge{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font-weight:bold}
+.mk-badge::before{content:"";width:9px;height:9px;border-radius:50%;background:currentColor}
+.mk-badge.ok{color:var(--mk-ok)} .mk-badge.warn{color:var(--mk-warn)} .mk-badge.bad{color:var(--mk-bad)}
+/* rows of buttons, command output */
+.mk-act{margin:9px 0 0;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.mk-out{white-space:pre-wrap;word-break:break-word;font-family:monospace;font-size:12px;line-height:18px;
+  background:var(--mk-soft);border:1px solid var(--mk-line);border-radius:3px;padding:8px 10px;margin:9px 0;
+  max-height:240px;overflow:auto;display:none}
+.mk-page textarea.mk-report{width:100%;height:260px;font-family:monospace;font-size:12px;margin-top:9px;box-sizing:border-box}
+/* state block on the overview */
+.mk-hero{display:flex;align-items:center;gap:12px 20px;flex-wrap:wrap;border:1px solid var(--mk-line);
+  border-radius:4px;background:var(--mk-soft);padding:14px 16px;margin:0 0 9px}
+.mk-hero-main{flex:1 1 260px;min-width:0}
+.mk-hero .mk-act{margin:0}
+.mk-state{font-size:20px;line-height:28px;font-weight:bold;display:flex;align-items:center;gap:10px}
+.mk-state i{width:12px;height:12px;border-radius:50%;background:currentColor;flex:0 0 auto}
+.mk-sub{margin:2px 0 0 22px;word-break:break-word}
+.mk-kv td:first-child{width:33%}
+.mk-kv b{font-weight:normal}
+/* latency: a dot carries the grade, the number stays in the text colour */
+.mk-pill{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.mk-pill::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;opacity:.35;flex:0 0 auto}
+.mk-pill.ok::before{background:var(--mk-ok);opacity:1}
+.mk-pill.warn::before{background:var(--mk-warn);opacity:1}
+.mk-pill.bad::before{background:var(--mk-bad);opacity:1}
+/* figures in a row */
+.mk-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:1px solid var(--mk-line);
+  border-bottom:1px solid var(--mk-line);margin:0 0 9px}
+.mk-kpi{padding:9px 10px}
+.mk-kpi>span{display:block;opacity:.65}
+.mk-kpi>b{display:block;font-size:18px;line-height:26px;white-space:nowrap}
+/* checks */
+.mk-checks details{border-top:1px solid var(--mk-line);border-bottom:1px solid var(--mk-line)}
+.mk-checks summary{cursor:pointer;padding:10px;font-weight:bold}
+.mk-chk{display:flex;align-items:center;gap:10px;padding:9px 10px;border-top:1px solid var(--mk-line)}
+.mk-chk i{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:currentColor;opacity:.35}
+.mk-chk.ok i{background:var(--mk-ok);opacity:1}
+.mk-chk.warn i{background:var(--mk-warn);opacity:1}
+.mk-chk.bad i{background:var(--mk-bad);opacity:1}
+.mk-chk>span{flex:1 1 auto;min-width:0;word-break:break-word}
+.mk-chk>b{flex:0 0 auto}
+/* charts */
+.mk-plot{position:relative;height:150px;border:1px solid var(--mk-line);border-radius:3px;overflow:hidden}
+.mk-plot.low{height:90px}
+.mk-plot svg{display:block;width:100%;height:100%}
+.mk-plot .y{position:absolute;top:3px;left:6px;font-size:11px;line-height:14px;opacity:.65;pointer-events:none}
+.mk-plot .x{position:absolute;top:0;bottom:0;width:1px;background:currentColor;opacity:.45;pointer-events:none;display:none}
+.mk-plot .tip{position:absolute;top:6px;padding:4px 8px;border:1px solid var(--mk-line);border-radius:3px;
+  background:var(--mk-face);font-size:12px;line-height:17px;white-space:nowrap;pointer-events:none;display:none}
+.mk-axis{display:flex;justify-content:space-between;font-size:11px;line-height:18px;opacity:.65}
+.mk-leg{display:flex;gap:4px 20px;flex-wrap:wrap;margin:2px 0 0}
+.mk-leg span{display:inline-flex;align-items:center;gap:7px}
+.mk-leg i,.mk-plot .tip i{width:10px;height:10px;border-radius:2px;display:inline-block;flex:0 0 auto}
+.mk-plot .tip i{width:8px;height:8px;margin-right:5px}
+/* one-line form: a site and what to do with it */
 .mk-qa{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .mk-qa input{flex:1 1 260px;min-width:0}
-/* ---- visual layer: panels, hero, KPI tiles, server cards. Everything is scoped
-   under .mk-page, the root of OUR pages only, so stock LuCI pages and the theme
-   itself are never restyled. ---- */
-.mk-page .cbi-section.mk-panel{border:1px solid var(--mk-line);border-radius:12px;padding:14px 16px 16px;
-  margin:0 0 14px;background:var(--mk-soft);box-shadow:none}
-.mk-page .cbi-section.mk-panel>h3{display:flex;align-items:center;gap:8px;margin:0 0 10px;padding:0;border:0;
-  font-size:15px;font-weight:700;background:none}
-.mk-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 2px 14px}
-.mk-head h2{margin:0;font-weight:800;letter-spacing:-.02em}
-.mk-head .mk-sub{font-size:12px;opacity:.6}
-.mk-head .mk-ver{font-size:11px;opacity:.6;border:1px solid var(--mk-line);border-radius:999px;padding:2px 8px}
-.mk-hero{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:16px;align-items:start}
-.mk-hero-main{display:flex;flex-direction:column;gap:10px}
-.mk-state{font-size:22px;font-weight:800;letter-spacing:-.01em;display:flex;align-items:center;gap:10px}
-.mk-state i{width:12px;height:12px;border-radius:50%;background:currentColor;flex:0 0 auto}
-.mk-kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 14px;font-size:13px}
-.mk-kv>span{opacity:.6;white-space:nowrap}
-.mk-kv>b{font-weight:600;word-break:break-word}
-.mk-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.mk-kpi{border:1px solid var(--mk-line);border-radius:10px;padding:9px 12px}
-.mk-kpi>span{display:block;font-size:11px;opacity:.6;letter-spacing:.02em}
-.mk-kpi>b{display:block;font-size:18px;font-weight:700;margin-top:2px;white-space:nowrap}
-.mk-pill{display:inline-block;font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;
-  background:rgba(127,127,127,.13);white-space:nowrap}
-.mk-pill.ok{color:var(--mk-ok);background:rgba(22,163,74,.13)}
-.mk-pill.warn{color:var(--mk-warn);background:rgba(217,119,6,.13)}
-.mk-pill.bad{color:var(--mk-bad);background:rgba(220,38,38,.13)}
-.mk-srvs{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
-.mk-srv{border:1px solid var(--mk-line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:7px}
-.mk-srv.active{border-color:var(--mk-ok);box-shadow:inset 0 0 0 1px var(--mk-ok)}
-.mk-srv-h{display:flex;justify-content:space-between;align-items:center;gap:8px}
-.mk-srv-h>b{font-size:14px;font-weight:700}
-.mk-srv-m{display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px}
-.mk-srv-m>small{opacity:.55}
-.mk-srv-a{margin-top:auto;display:flex;gap:6px}
-.mk-lists{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px}
-.mk-list{display:flex;gap:9px;align-items:flex-start;border:1px solid var(--mk-line);border-radius:10px;padding:9px 11px;cursor:pointer}
-.mk-list.on{border-color:var(--mk-ok);box-shadow:inset 0 0 0 1px var(--mk-ok)}
-.mk-list input{margin-top:3px}
-.mk-list b{display:block;font-size:13px}
-.mk-list small{display:block;font-size:11px;opacity:.6;line-height:1.35}
-/* Phones: cards go full width, buttons become tappable, tables turn into
-   stacked rows using each cell's data-label. */
+.mk-ev td{vertical-align:top}
+.mk-ev .t{white-space:nowrap}
+.mk-scroll{max-height:380px;overflow:auto}
+/* services as checkboxes in named groups */
+.mk-grid{display:block;width:100%}
+.mk-grid h5{margin:12px 0 4px;line-height:20px;font-size:13px}
+.mk-grid h5:first-child{margin-top:0}
+.mk-grid-in{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:0 18px;border-top:1px solid var(--mk-line)}
+.mk-grid label{display:flex;align-items:flex-start;gap:9px;padding:8px 4px;margin:0;cursor:pointer;float:none;width:auto;text-align:left}
+.mk-grid label:hover{background:var(--mk-soft)}
+.mk-grid input{flex:0 0 auto;margin:2px 0 0}
+.mk-grid label>span{line-height:18px}
+.mk-grid small{display:block;font-size:12px;line-height:16px;opacity:.65}
+.mk-page .mk-wide>.cbi-value-field,.mk-page .cbi-value-field.mk-wide{margin-left:0}
+/* long lists of domains and subnets: chips instead of a 210 px column */
+.mk-page .cbi-dynlist{display:flex;flex-direction:row;flex-wrap:wrap;gap:6px;width:100%;max-width:none}
+.mk-page .cbi-dynlist>.item{margin:0;flex:0 0 auto;max-width:100%}
+.mk-page .cbi-dynlist>.add-item{flex:1 1 100%;max-width:400px}
+.mk-page .cbi-section-actions{white-space:nowrap;width:auto}
+.mk-page .cbi-section-actions>div{display:flex;justify-content:flex-end;gap:4px}
+.mk-page .cbi-section-actions>div>*{flex:0 0 auto!important;margin:0}
+.mk-page [data-name="sub_url"] input{width:100%;max-width:520px;box-sizing:border-box}
+.mk-page .cbi-radio{display:flex;align-items:flex-start;gap:6px;height:auto;line-height:20px;margin:5px 0}
+.mk-page .cbi-radio input{flex:0 0 auto;margin:3px 0 0}
+.mk-page .cbi-radio>label{display:none}
+.mk-page .cbi-radio+br{display:none}
+/* own sub-pages keep readable on a phone */
 @media (max-width:700px){
-  .mk-hero{grid-template-columns:1fr}
-  .mk-state{font-size:19px}
-  .mk-card{min-width:100%;flex-basis:100%}
-  .mk-act{gap:8px}
-  .mk-act button,.mk-act input{flex:1 1 100%;min-height:44px}
-  .mk-qa input{flex:1 1 100%}
-  .mk-chk{align-items:flex-start;flex-wrap:wrap}
-  .mk-chk button{margin-left:19px;min-height:38px}
-  .mk-page table.mk-resp thead,.mk-page table.mk-resp tr.table-titles{display:none}
-  .mk-page table.mk-resp tr{display:block;border-bottom:1px solid var(--mk-line);padding:6px 0}
-  .mk-page table.mk-resp tr:last-child{border-bottom:0}
-  .mk-page table.mk-resp td{display:flex;justify-content:space-between;gap:14px;padding:3px 8px;border:0}
-  .mk-page table.mk-resp td::before{content:attr(data-label);opacity:.6;flex:0 0 auto}
-  .mk-chart{height:100px}
+  .mk-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .mk-act button,.mk-qa button{flex:1 1 auto;min-height:40px}
+  .mk-hero .mk-act{width:100%}
+  .mk-qa input{flex:1 1 100%;min-height:40px}
+  .mk-chk{flex-wrap:wrap}
+  .mk-chk button{margin-left:19px;min-height:36px}
+  .mk-page .cbi-section-actions>div>*{flex:1 1 auto!important}
+  .mk-page table.mk-resp,.mk-page table.mk-resp tbody{display:block}
+  .mk-page table.mk-resp tr.table-titles{display:none}
+  .mk-page table.mk-resp tr{display:block;border-top:1px solid var(--mk-line);padding:6px 0}
+  .mk-page table.mk-resp td{display:flex;justify-content:space-between;gap:14px;padding:3px 4px;border:0;
+    width:auto;text-align:right;word-break:break-word}
+  .mk-page table.mk-resp td::before{content:attr(data-label);opacity:.65;flex:0 0 auto;text-align:left}
+  .mk-plot{height:120px}
 }
 `;
 
@@ -158,7 +168,21 @@ function fmtRate(bps){
   bps = bps || 0;
   if (bps >= 1048576) return (bps/1048576).toFixed(1)+' МБ/с';
   if (bps >= 1024)    return (bps/1024).toFixed(0)+' КБ/с';
-  return bps+' Б/с';
+  return Math.round(bps)+' Б/с';
+}
+
+function clock(ts, sec){
+  var d=new Date(ts*1000), z=function(n){ return ('0'+n).slice(-2); };
+  return z(d.getHours())+':'+z(d.getMinutes())+(sec?':'+z(d.getSeconds()):'');
+}
+
+// Labels are free text and subscriptions put '|' into them ("Финляндия|4.81TB|102D"),
+// which is also the separator of every CLI record. The label is therefore never at a
+// known index from the left: the fixed fields are counted from the END of the line.
+// tail(line, n) -> [everything before the last n fields, field, field, …]
+function tail(l, n){
+  var f=l.split('|'); if(f.length<n+1) return null;
+  return [f.slice(0,f.length-n).join('|')].concat(f.slice(f.length-n));
 }
 
 // Human names for the community lists — the raw ids (russia_inside, google_ai…)
@@ -191,7 +215,7 @@ var Base = baseclass.extend({
   CSS: CSS,
   LIST_INFO: LIST_INFO,
   buf: [],
-  MAXPTS: 90,
+  MAXPTS: 1200,
   pingMap: {},
   // real latency THROUGH each server (`urltest`): sec -> ms or '—'
   utMap: {},
@@ -213,7 +237,9 @@ var Base = baseclass.extend({
       var txt=function(k){ return (sec[k]||[]).join('\n').trim(); };
       self.pingMap={};
       txt('pingcache').split('\n').forEach(function(l){
-        var f=l.split('|'); if(f[0]) self.pingMap[f[0]]=f[3]; });
+        // sid|label|address|ms[|active]
+        var f=l.split('|'), n=f.length; if(!f[0]||n<4) return;
+        self.pingMap[f[0]]=(n>4 && /^[01]$/.test(f[n-1])) ? f[n-2] : f[n-1]; });
       self.parseUrltest(txt('urltest'));
       self._hist=txt('history'); self._pingHist=txt('pinghist');
       self._pre=txt('status') ? { t:Date.now(), out:txt('status') } : null;
@@ -236,21 +262,20 @@ var Base = baseclass.extend({
     (text||'').trim().split('\n').forEach(function(l){
       if(l.charAt(0)==='#'){
         l.slice(1).split('|').forEach(function(kv){ var i=kv.indexOf('='); if(i>0) self.utMeta[kv.slice(0,i)]=kv.slice(i+1); });
-      } else { var f=l.split('|'); if(f[0]){ self.utMap[f[0]]=f[2]; self.utNote[f[0]]=f[3]||''; } }
+      } else { var f=l.split('|'), n=f.length;
+        if(f[0]&&n>=4){ self.utMap[f[0]]=f[n-2]; self.utNote[f[0]]=f[n-1]; } }
     });
   },
 
   // one line under the button: when the numbers were taken, or how far a run is
   utText: function(){
     var m=this.utMeta;
-    if(!m.ts) return 'Реальная задержка ещё не проверялась — нажмите «Проверить серверы».';
-    if(m.state==='running') return 'Проверяю серверы… '+(m.done||0)+' из '+(m.total||'?');
-    var d=new Date((+m.ts)*1000), ago=Math.max(0,Math.round((Date.now()-d.getTime())/60000));
-    var self=this, bad=Object.keys(this.utNote).filter(function(k){ return self.utFailed(k); }).length;
-    var hh=('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);
-    return 'Проверено в '+hh+' ('+(ago<1?'только что':ago+' мин назад')+'). '+
-      (bad?'Не ответили: '+bad+'. ':'')+
-      '«Через сервер» — полный путь: роутер → вход → выход → интернет. «До входа» одинаков у серверов с общим входом.';
+    if(!m.ts) return 'Задержка ещё не измерялась. Нажмите «Проверить серверы».';
+    if(m.state==='running') return 'Проверяю серверы: '+(m.done||0)+' из '+(m.total||'?')+'…';
+    var self=this, ago=Math.max(0,Math.round((Date.now()/1000-m.ts)/60));
+    var bad=Object.keys(this.utNote).filter(function(k){ return self.utFailed(k); }).length;
+    return 'Проверено в '+clock(+m.ts)+' ('+(ago<1?'только что':ago<120?ago+' мин назад':Math.round(ago/60)+' ч назад')+').'+
+      (bad?' Не ответили: '+bad+'.':'');
   },
 
   // the last urltest said this server did not pass a request at all
@@ -261,8 +286,16 @@ var Base = baseclass.extend({
 
   srvLabel: function(sec, base){
     var rt=this.utMap[sec], ms=this.pingMap[sec];
-    if(rt && rt!=='—') return base+' · '+rt+'ms';
-    return base + (ms && ms!=='—' ? ' · вход '+ms+'ms' : '');
+    base=this.shortName(base);
+    if(rt && rt!=='—') return base+' · '+rt+' мс';
+    return base + (ms && ms!=='—' ? ' · до входа '+ms+' мс' : '');
+  },
+
+  // "🇫🇮 Финляндия-81|📊4.81TB|⏳102D" -> the name; the rest is quota and expiry
+  shortName: function(label){ return String(label||'').split('|')[0].trim(); },
+  labelNode: function(label){
+    var p=String(label||'').split('|').map(function(x){ return x.trim(); }).filter(Boolean);
+    return E('span',{},[ E('b',{},[p[0]||'—']) ].concat(p.length>1 ? [ E('br'), E('small',{'class':'mk-dim'},[p.slice(1).join(' · ')]) ] : []));
   },
 
   // fs.exec resolves with {code,stdout,stderr} whatever the command returned, and
@@ -287,37 +320,44 @@ var Base = baseclass.extend({
     return n<=g ? 'mk-up' : (n<=y ? 'mk-warn' : 'mk-down');
   },
 
-  // colour the latency columns: ICMP to the entry (green <=60) and the real path
-  // through the server (green <=500: TLS to the entry + the exit + the request)
-  colorPings: function(){
-    var lim={ 'До входа, мс':[60,120], 'Пинг, мс':[60,120], 'Через сервер, мс':[500,1000] };
-    var col=function(ms,g,y){ var n=parseInt(ms);
-      return isNaN(n)?'var(--mk-bad)':(n<=g?'var(--mk-ok)':(n<=y?'var(--mk-warn)':'var(--mk-bad)')); };
-    document.querySelectorAll('table').forEach(function(tbl){
-      var hdr=tbl.querySelector('tr'); if(!hdr) return;
-      Array.prototype.forEach.call(hdr.children,function(th,idx){
-        var l=lim[(th.textContent||'').trim()]; if(!l) return;
-        var rows=tbl.querySelectorAll('tr');
-        for(var r=1;r<rows.length;r++){ var c=rows[r].children[idx]; if(!c) continue;
-          c.style.fontWeight='bold'; c.style.color=col(c.textContent,l[0],l[1]); }
-      });
+  // a latency cell of the servers table; kind 'rt' = through the server, 'net' = to
+  // the entry. paintLatency() refills every such cell from the maps, so a finished
+  // measurement shows up without re-rendering the form
+  latFill: function(node, sid, kind){
+    node.innerHTML='';
+    var rt=(kind==='rt'), wait=rt && this.utMeta.state==='running' && this.utMap[sid]==null;
+    node.appendChild(wait ? E('span',{'class':'mk-dim'},['проверяю…'])
+      : this.latPill(rt?this.utMap[sid]:this.pingMap[sid], kind, '', rt&&this.utFailed(sid)));
+    return node;
+  },
+  latCell: function(sid, kind){ return this.latFill(E('span',{'data-lat':kind,'data-lat-sid':sid}), sid, kind); },
+  paintLatency: function(){
+    var self=this;
+    document.querySelectorAll('[data-lat]').forEach(function(n){
+      self.latFill(n, n.getAttribute('data-lat-sid'), n.getAttribute('data-lat')); });
+  },
+
+  // modal yes/no in the theme's own style; resolves to true only on the confirm button
+  confirmBox: function(title, text, ok, danger){
+    return new Promise(function(resolve){
+      var done=function(v){ return function(){ ui.hideModal(); resolve(v); }; };
+      ui.showModal(title,[
+        E('p',{},[text]),
+        E('div',{'class':'button-row'},[
+          E('button',{'class':'btn cbi-button',click:done(false)},[_('Отмена')]), ' ',
+          E('button',{'class':'btn cbi-button '+(danger?'cbi-button-negative':'cbi-button-positive')+' important',click:done(true)},[ok])
+        ])
+      ]);
     });
   },
 
-  // write fresh urltest numbers into the "Через сервер" cells without a reload
-  paintUrltest: function(){
-    var self=this;
-    document.querySelectorAll('table').forEach(function(tbl){
-      var hdr=tbl.querySelector('tr'); if(!hdr) return; var idx=-1;
-      Array.prototype.forEach.call(hdr.children,function(th,i){ if((th.textContent||'').trim()==='Через сервер, мс') idx=i; });
-      if(idx<0) return;
-      tbl.querySelectorAll('tr[data-sid]').forEach(function(tr){
-        var sid=tr.getAttribute('data-sid'), c=tr.children[idx];
-        if(c && self.utMap[sid]!=null) c.textContent=self.utCell(sid);
-      });
-    });
-    self.colorPings();
-    if(typeof self.paintCards==='function') self.paintCards();   // servers page cards
+  // LuCI is served over plain http, where navigator.clipboard does not exist: the old
+  // selection command still works there. Resolves to whether the text really was copied
+  copyText: function(node){
+    try{ if(navigator.clipboard && window.isSecureContext)
+      return navigator.clipboard.writeText(node.value).then(function(){ return true; },function(){ return false; }); }catch(e){}
+    try{ node.focus(); node.select(); return Promise.resolve(!!document.execCommand('copy')); }
+    catch(e){ return Promise.resolve(false); }
   },
 
   // poll a background `urltest start` until it finishes (or 3 min), repainting as
@@ -327,9 +367,9 @@ var Base = baseclass.extend({
     return new Promise(function(resolve){
       var tick=function(){
         self.run(['urltest','status']).then(function(r){
-          self.parseUrltest(r.out);
+          if(!r.code) self.parseUrltest(r.out);   // a lost poll must not wipe the numbers
           if(stateEl) stateEl.textContent=self.utText();
-          self.paintUrltest();
+          self.paintLatency();
           if(self.utMeta.state==='done' || Date.now()-t0>180000) resolve(null);
           else setTimeout(tick,1500);
         });
@@ -394,7 +434,7 @@ var Base = baseclass.extend({
           if(Date.now()-t0>300000){ say('mk-down',_('обновление идёт дольше 5 минут — смотрите журнал ниже')); return resolve(null); }
           say('mk-warn', step==='download' ? _('скачиваю файлы')+(cnt?' '+cnt.replace(/\[(\d+)\/(\d+)\]/,'$1 из $2'):'')+'…'
             : step==='check' ? _('проверяю файлы…') : step==='install' ? _('устанавливаю…')
-            : step==='restart' ? _('перезапускаю VPN (несколько секунд)…') : _('запускаю обновление…'));
+            : step==='restart' ? _('перезапускаю туннель (несколько секунд)…') : _('запускаю обновление…'));
           setTimeout(tick,1500);
         });
       };
@@ -410,12 +450,12 @@ var Base = baseclass.extend({
 
   mkBtn: function(key, cls, label, fn, out){
     var self=this;
-    var b=E('button',{'class':'cbi-button '+cls, click: ui.createHandlerFn(self,function(){
+    var b=E('button',{'class':'btn cbi-button '+cls, click: ui.createHandlerFn(self,function(){
       b._busy=true; b.setAttribute('disabled',''); var orig=b.textContent; b.textContent=label+'…';
       self._pre=null;   // the action changes the state the page was loaded with
-      return fn().then(function(txt){ if(txt!=null && out){ out.style.display='block'; out.textContent=txt; } })
+      return fn().then(function(txt){ if(out && txt!=null){ out.textContent=txt; out.style.display=String(txt).trim()?'block':'none'; } })
         .finally(function(){ b._busy=false; b.textContent=orig; self.refreshStatus(); });
-    })}, label);
+    })}, [label]);
     (this._btns=this._btns||{})[key]=b; return b;
   },
 
@@ -424,48 +464,76 @@ var Base = baseclass.extend({
     if(disabled) b.setAttribute('disabled',''); else b.removeAttribute('disabled');
   },
 
+  // start and stop never make sense together: show the one that does
+  _showBtn: function(k, on){ var b=this._btns&&this._btns[k]; if(b) b.style.display=on?'':'none'; },
+
   row: function(label, valNode){
-    return E('tr',{'class':'tr'},[
-      E('td',{'class':'td left','width':'34%'},label),
-      E('td',{'class':'td left'},[valNode])
-    ]);
+    return E('tr',{'class':'tr'},[ E('td',{'class':'td left','data-label':label},[label]), E('td',{'class':'td left'},[valNode]) ]);
+  },
+
+  // Line chart with a crosshair. pts = [[epoch, value per series…], …], x is real time:
+  // the seed is one point a minute and live points come every 5 s, so spacing by index
+  // would stretch the last minutes. Only numbers and our own names reach innerHTML.
+  chart: function(host, series, pts, fmt, low){
+    var c=host._c;
+    if(!c){
+      c=host._c={ svg:E('div',{style:'height:100%'}), y:E('div',{'class':'y'}), x:E('div',{'class':'x'}), tip:E('div',{'class':'tip'}),
+                  from:E('span'), to:E('span') };
+      c.plot=E('div',{'class':'mk-plot'+(low?' low':'')},[c.svg,c.y,c.x,c.tip]);
+      host.appendChild(c.plot); host.appendChild(E('div',{'class':'mk-axis'},[c.from,c.to]));
+      var hide=function(){ c.x.style.display=c.tip.style.display='none'; };
+      c.plot.addEventListener('pointerleave',hide);
+      c.plot.addEventListener('pointermove',function(ev){
+        var r=c.plot.getBoundingClientRect(), p=c.pts; if(!p||p.length<2) return hide();
+        var at=c.t0+(ev.clientX-r.left)/r.width*(c.t1-c.t0), best=p[0];
+        p.forEach(function(q){ if(Math.abs(q[0]-at)<Math.abs(best[0]-at)) best=q; });
+        var x=(best[0]-c.t0)/(c.t1-c.t0)*r.width;
+        c.x.style.display=c.tip.style.display='block'; c.x.style.left=x+'px';
+        c.tip.innerHTML=clock(best[0],true)+c.series.map(function(s,i){
+          return '<br><i style="background:'+s.col+'"></i>'+s.name+' <b>'+c.fmt(best[i+1])+'</b>'; }).join('');
+        var w=c.tip.offsetWidth; c.tip.style.left=Math.max(4,(x+w+16>r.width)?x-w-10:x+10)+'px';
+      });
+    }
+    var W=600, H=low?90:150, top=20, max=1;
+    pts.forEach(function(p){ for(var i=1;i<p.length;i++) if(p[i]>max) max=p[i]; });
+    c.pts=pts; c.series=series; c.fmt=fmt;
+    c.t0=pts.length?pts[0][0]:0; c.t1=pts.length?pts[pts.length-1][0]:1; if(c.t1<=c.t0) c.t1=c.t0+1;
+    var X=function(t){ return ((t-c.t0)/(c.t1-c.t0)*W).toFixed(1); }, Y=function(v){ return (H-1-v/max*(H-top)).toFixed(1); };
+    var svg='<svg viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none" aria-hidden="true">';
+    [top,(H+top)/2].forEach(function(y){
+      svg+='<line x1="0" x2="'+W+'" y1="'+y+'" y2="'+y+'" stroke="currentColor" stroke-opacity=".12" vector-effect="non-scaling-stroke"/>'; });
+    if(pts.length>1) series.forEach(function(s,i){
+      var d=''; pts.forEach(function(p,k){ d+=(k?'L':'M')+X(p[0])+' '+Y(p[i+1]); });
+      svg+='<path d="'+d+'L'+W+' '+H+'L0 '+H+'Z" fill="'+s.col+'" fill-opacity=".1"/>'
+        +'<path d="'+d+'" fill="none" stroke="'+s.col+'" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>'; });
+    c.svg.innerHTML=svg+'</svg>';
+    c.y.textContent=pts.length>1 ? fmt(max) : _('данные накапливаются…');
+    c.from.textContent=pts.length>1?clock(c.t0):''; c.to.textContent=pts.length>1?clock(c.t1):'';
+  },
+
+  // "epoch,rx,tx" lines of the router's own history: the chart is not empty on open
+  seedTraffic: function(){
+    this.buf=(this._hist||'').split('\n').map(function(l){ return l.split(',').map(Number); })
+      .filter(function(f){ return f.length>=3 && f[0]>0 && !isNaN(f[1]) && !isNaN(f[2]); })
+      .map(function(f){ return [f[0],f[1],f[2]]; });
+    this.drawChart();
   },
 
   drawChart: function(){
     if(!this._svg) return;
-    var b=this.buf, W=600, H=130, pad=6;
-    var max=1; b.forEach(function(p){ if(p.rx>max)max=p.rx; if(p.tx>max)max=p.tx; });
-    var n=b.length, step = n>1 ? W/(n-1) : W;
-    var Y=function(v){ return (H-pad-(v/max)*(H-pad*2)).toFixed(1); };
-    var path=function(key,close){
-      if(!n) return '';
-      var d=''; b.forEach(function(p,i){
-        var x=(i*step).toFixed(1);
-        d += (i?'L':'M')+x+' '+Y(p[key])+' ';
-      });
-      if(close) d += 'L'+((n-1)*step).toFixed(1)+' '+H+' L0 '+H+' Z';
-      return d;
-    };
-    var grid=''; for(var g=1; g<4; g++){ var gy=(H*g/4).toFixed(1);
-      grid += '<line x1="0" y1="'+gy+'" x2="'+W+'" y2="'+gy+'" stroke="currentColor" stroke-opacity=".12"/>'; }
-    var last=b[n-1]||{rx:0,tx:0};
-    this._leg.innerHTML=''
-      + '<span><i style="background:'+RX_COL+'"></i>'+_('Загрузка')+' <b>'+fmtRate(last.rx)+'</b></span>'
-      + '<span><i style="background:'+TX_COL+'"></i>'+_('Отдача')+' <b>'+fmtRate(last.tx)+'</b></span>'
-      + '<span style="opacity:.65">'+_('пик')+' <b>'+fmtRate(max)+'</b></span>';
-    this._svg.innerHTML=''
-      + '<svg class="mk-chart" viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none">'
-      + grid
-      + '<path d="'+path('rx',true)+'" fill="'+RX_COL+'" fill-opacity=".22"/>'
-      + '<path d="'+path('rx',false)+'" fill="none" stroke="'+RX_COL+'" stroke-width="1.5" stroke-linejoin="round"/>'
-      + '<path d="'+path('tx',true)+'" fill="'+TX_COL+'" fill-opacity=".18"/>'
-      + '<path d="'+path('tx',false)+'" fill="none" stroke="'+TX_COL+'" stroke-width="1.5" stroke-linejoin="round"/>'
-      + '</svg>';
+    var b=this.buf, last=b[b.length-1]||[0,0,0], S=[{name:_('Загрузка'),col:RX_COL},{name:_('Отдача'),col:TX_COL}];
+    this.chart(this._svg, S, b, fmtRate);
+    this._leg.innerHTML=S.map(function(s,i){
+      return '<span><i style="background:'+s.col+'"></i>'+s.name+' <b>'+fmtRate(last[i+1])+'</b></span>'; }).join('');
   },
 
   pushSample: function(rx,tx){
-    this.buf.push({rx:+rx||0, tx:+tx||0});
-    if(this.buf.length>this.MAXPTS) this.buf.shift();
+    var now=Math.round(Date.now()/1000), b=this.buf;
+    // the browser clock may differ from the router's: never draw backwards
+    if(b.length && now<=b[b.length-1][0]) now=b[b.length-1][0]+1;
+    // the counters start from zero again after a restart, which reads as a negative rate
+    b.push([now,Math.max(0,+rx||0),Math.max(0,+tx||0)]);
+    while(b.length>this.MAXPTS || (b.length>2 && now-b[0][0]>5400)) b.shift();
     this.drawChart();
   },
 
@@ -473,94 +541,74 @@ var Base = baseclass.extend({
     var self=this; if(!self._pingsvg) return Promise.resolve();
     var have=self._pingHist; self._pingHist=null;   // the first draw came with the page
     return (have!=null ? Promise.resolve(have) : self.exec(['ping-history'])).then(function(csv){
-      var b=[]; (csv||'').trim().split('\n').forEach(function(l){
-        var f=l.split(','); if(f.length>=2){ var v=parseInt(f[1]); if(!isNaN(v)) b.push(v); } });
-      b=b.slice(-90);
-      if(!b.length){ self._pingsvg.innerHTML='<div class="mk-hint">'+_('история накапливается (раз в минуту)…')+'</div>'; return; }
-      var W=600,H=70,pad=8, max=1,min=1e9;
-      b.forEach(function(v){ if(v>max)max=v; if(v<min)min=v; });
-      if(min===1e9)min=0; var rng=(max-min)||1, n=b.length, step=n>1?W/(n-1):W;
-      var Y=function(v){ return (H-pad-((v-min)/rng)*(H-pad*2)).toFixed(1); };
-      var d=''; b.forEach(function(v,i){ d+=(i?'L':'M')+(i*step).toFixed(1)+' '+Y(v)+' '; });
-      var last=b[n-1], col=(last<=60?'var(--mk-ok)':(last<=120?'var(--mk-warn)':'var(--mk-bad)'));
-      self._pingsvg.innerHTML=
-        '<svg class="mk-chart" style="height:70px" viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none">'
-        +'<path d="'+d+'L'+((n-1)*step).toFixed(1)+' '+H+' L0 '+H+' Z" fill="'+col+'" fill-opacity=".15"/>'
-        +'<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="1.5" stroke-linejoin="round"/></svg>'
-        +'<div class="mk-hint" style="margin-top:4px">'+_('текущий')+' <b class="'+self.pingClass(last,'net')
-        +'">'+last+' ms</b> · '+_('мин')+' '+min+' · '+_('макс')+' '+max+'</div>';
+      var b=(csv||'').trim().split('\n').map(function(l){ var f=l.split(','); return [+f[0],parseInt(f[1])]; })
+        .filter(function(p){ return p[0]>0 && !isNaN(p[1]); }).slice(-90);
+      self.chart(self._pingsvg,[{name:_('Пинг'),col:RX_COL}],b,function(v){ return v+' мс'; },true);
+      if(self._pingleg && b.length){
+        var v=b.map(function(p){ return p[1]; });
+        self._pingleg.textContent=_('сейчас')+' '+v[v.length-1]+' мс · '+_('мин')+' '+Math.min.apply(null,v)+' · '+_('макс')+' '+Math.max.apply(null,v);
+      }
     });
   },
+
+  // header + rows; an empty table says so instead of showing bare titles
+  table: function(titles, rows, empty, cls){
+    var t=E('table',{'class':'table mk-resp'+(cls?' '+cls:'')},[
+      E('tr',{'class':'tr table-titles'}, titles.map(function(x){ return E('th',{'class':'th'},[x]); })) ]);
+    rows.forEach(function(r){
+      t.appendChild(E('tr',{'class':'tr'}, r.map(function(c,i){
+        return E('td',{'class':'td','data-label':titles[i]},[c]); }))); });
+    if(!rows.length) t.appendChild(E('tr',{'class':'tr'},[ E('td',{'class':'td mk-dim',colspan:String(titles.length)},[empty]) ]));
+    return t;
+  },
+  fill: function(host, node){ host.innerHTML=''; host.appendChild(node); },
 
   loadTunnels: function(force){
     var self=this; if(!self._tuns) return Promise.resolve();
     // plain call uses the CLI's 300s exit-IP cache; force=true re-probes
     return self.exec(force?['tunnels','fresh']:['tunnels']).then(function(t){
-      // the default tunnel's exit IP also belongs in the hero card
-      var d=(t||'').split('\n').filter(function(l){ return l.indexOf('default|')===0; })[0];
-      if(self._hero && d){ var df=d.split('|'); self._hero.exit.textContent=(df[3]&&df[3]!=='—')?df[3]:_('нет выхода'); }
-      self._tuns.innerHTML='';
+      if(self._stopped) return self.paintStopped();
+      var rows=[];
       (t||'').trim().split('\n').forEach(function(l){
-        if(!l) return; var f=l.split('|'); if(f.length<4) return;
-        var ok=(f[3]&&f[3]!=='—');
-        self._tuns.appendChild(E('div',{'class':'mk-card'},[
-          E('div',{'class':'mk-card-h'},[ E('b',{},[self.tunName(f[0])]),
-            E('span',{'class':'mk-badge '+(ok?'ok':'bad')}, ok?_('● активен'):_('● нет выхода')) ]),
-          E('div',{'class':'mk-card-r'},[E('span',{},_('Сервер')), E('b',{},[f[1]||'—'])]),
-          E('div',{'class':'mk-card-r'},[E('span',{},_('Внешний IP')), E('b',{},[f[3]||'—'])]),
-          E('div',{'class':'mk-card-r'},[E('span',{},'SOCKS'), E('b',{},[f[2]])])
-        ]));
+        // name|servers|socks|exit; the name is "default" or "<group label> [<lists>]",
+        // and both it and the servers may hold '|'
+        var f=tail(l,2), m=f&&f[0].match(/^(default|.*?\])\|(.*)$/); if(!m) return;
+        rows.push({name:m[1],srv:m[2],socks:f[1],exit:f[2],ok:!!(f[2]&&f[2]!=='—')});
       });
-      if(!self._tuns.children.length) self._tuns.appendChild(E('div',{'class':'mk-hint'},_('нет туннелей')));
+      var d=rows.filter(function(r){ return r.name==='default'; })[0];
+      if(self._hero && d) self._hero.exit.textContent=d.ok?d.exit:_('нет выхода');
+      self.fill(self._tuns, self.table([_('Туннель'),_('Сервер'),_('Внешний IP'),'SOCKS5',_('Состояние')],
+        rows.map(function(r){ return [ E('b',{},[self.tunName(r.name)]), self.shortName(r.srv)||'—', r.exit||'—', r.socks,
+          E('span',{'class':r.ok?'mk-up':'mk-down'},[r.ok?_('работает'):_('нет выхода')]) ]; }), _('нет туннелей')));
     });
   },
 
   loadClients: function(){
     var self=this; if(!self._clients) return Promise.resolve();
     return self.exec(['clients']).then(function(t){
-      var rows=[E('tr',{'class':'tr table-titles'},[
-        E('th',{'class':'th'},_('Устройство')), E('th',{'class':'th'},'IP'),
-        E('th',{'class':'th'},_('Соединений')), E('th',{'class':'th'},_('Через туннель')),
-        E('th',{'class':'th'},_('Трафик'))])];
+      var rows=[];
       (t||'').trim().split('\n').forEach(function(l){
-        if(!l) return; var f=l.split('|'); if(f.length<5) return;
-        var routed=parseInt(f[3])||0, rc=E('td',{'class':'td','data-label':_('Через туннель')});
-        rc.innerHTML = routed>0 ? '<b class="mk-up">● '+routed+'</b>' : '<span style="opacity:.5">—</span>';
-        rows.push(E('tr',{'class':'tr'},[
-          E('td',{'class':'td','data-label':_('Устройство')}, [f[1]==='?'?'—':f[1]]),
-          E('td',{'class':'td','data-label':'IP'}, [f[0]]),
-          E('td',{'class':'td','data-label':_('Соединений')}, [f[2]]),
-          rc,
-          E('td',{'class':'td','data-label':_('Трафик')}, [self.fmtBytes(f[4])])
-        ]));
+        var f=l.split('|'), n=f.length; if(n<5) return;   // ip|host|conns|routed|bytes
+        var host=f.slice(1,n-3).join('|'), routed=parseInt(f[n-2])||0;
+        rows.push([ host==='?'?'—':host, f[0], f[n-3],
+          routed>0 ? E('b',{'class':'mk-up'},[String(routed)]) : E('span',{'class':'mk-dim'},['—']), self.fmtBytes(f[n-1]) ]);
       });
-      if(rows.length===1) rows.push(E('tr',{'class':'tr'},[
-        E('td',{'class':'td',colspan:'5',style:'opacity:.6'},_('нет активных клиентов'))]));
-      self._clients.innerHTML=''; self._clients.appendChild(E('table',{'class':'table mk-resp'},rows));
+      self.fill(self._clients, self.table([_('Устройство'),'IP',_('Соединений'),_('Через туннель'),_('Трафик')], rows, _('нет активных устройств')));
     });
   },
 
   runSelfcheck: function(){
     var self=this;
-    self._scout.innerHTML='<div class="mk-hint">'+_('проверяю выходы и сервисы (10–20 c)…')+'</div>';
+    self.fill(self._scout, E('div',{'class':'mk-hint'},[_('Проверяю выходы и сервисы, это 10–20 секунд…')]));
     return self.exec(['selfcheck']).then(function(t){
       var code=function(c){ c=parseInt(c); var ok=(c>=200&&c<400);
-        return '<b class="'+(ok?'mk-up':'mk-down')+'">'+(isNaN(c)?'—':(ok?'✓ '+c:(c?'✗ '+c:_('✗ нет ответа'))))+'</b>'; };
-      var rows=[E('tr',{'class':'tr table-titles'},[
-        E('th',{'class':'th'},_('Туннель')), E('th',{'class':'th'},_('Внешний IP')),
-        E('th',{'class':'th'},_('Страна')), E('th',{'class':'th'},'YouTube'),
-        E('th',{'class':'th'},'Telegram'), E('th',{'class':'th'},'Discord')])];
+        return E('span',{'class':ok?'mk-up':'mk-down'},[ isNaN(c)?'—':ok?_('открывается'):c?_('ошибка')+' '+c:_('нет ответа') ]); };
+      var rows=[];
       (t||'').trim().split('\n').forEach(function(l){
-        if(!l) return; var f=l.split('|'); if(f.length<6) return;
-        var tr=E('tr',{'class':'tr'},[
-          E('td',{'class':'td','data-label':_('Туннель')},[self.tunName(f[0])]),
-          E('td',{'class':'td','data-label':_('Внешний IP')},[f[1]]),
-          E('td',{'class':'td','data-label':_('Страна')},[f[2]])]);
-        ['YouTube','Telegram','Discord'].forEach(function(lbl,k){
-          var td=E('td',{'class':'td','data-label':lbl}); td.innerHTML=code(f[k+3]); tr.appendChild(td); });
-        rows.push(tr);
+        var f=tail(l,5); if(!f) return;   // name|exit|country|yt|tg|dc
+        rows.push([ E('b',{},[self.tunName(f[0])]), f[1], f[2], code(f[3]), code(f[4]), code(f[5]) ]);
       });
-      self._scout.innerHTML=''; self._scout.appendChild(E('table',{'class':'table mk-resp'},rows));
+      self.fill(self._scout, self.table([_('Туннель'),_('Внешний IP'),_('Страна'),'YouTube','Telegram','Discord'], rows, _('нет туннелей')));
       return null;
     });
   },
@@ -571,9 +619,9 @@ var Base = baseclass.extend({
   loadHealth: function(){
     var self=this; if(!self._checks) return Promise.resolve();
     return self.exec(['health']).then(function(t){
+      if(self._stopped) return self.paintStopped();
       var rows=(t||'').trim().split('\n').filter(function(l){ return l.indexOf('check|')===0; });
-      var rank={ok:0,na:1,warn:2,bad:3}, worst='ok';
-      self._checks.innerHTML='';
+      var rank={ok:0,na:1,warn:2,bad:3}, worst='ok', bad=0, list=[];
       rows.forEach(function(l){
         // `emit` interpolates the group label into field 3 unescaped, so a label
         // containing '|' shifted every later field: f[4] stopped being the fix
@@ -586,41 +634,55 @@ var Base = baseclass.extend({
         var txt=f.slice(3, wide?f.length-1:f.length).join('|');
         if(!FIXES[fix]) fix='';
         if((rank[sev]||0)>(rank[worst]||0)) worst=sev;
+        if((rank[sev]||0)>1) bad++;
+        var word={warn:_('внимание'),bad:_('ошибка')}[sev];   // never by colour alone
         var row=E('div',{'class':'mk-chk '+sev},[ E('i',{}), E('span',{},[txt]) ]);
-        if(fix) row.appendChild(E('button',{'class':'cbi-button cbi-button-apply',
+        if(word) row.appendChild(E('b',{'class':sev==='bad'?'mk-down':'mk-warn'},[word]));
+        if(fix) row.appendChild(E('button',{'class':'btn cbi-button cbi-button-action important',
           click: ui.createHandlerFn(self,function(){
             return self.exec(fix.split(' ')).then(function(){ return self.loadHealth(); });
-          })}, _('Исправить')));
-        self._checks.appendChild(row);
+          })}, [_('Исправить')]));
+        list.push([rank[sev]||0,row]);
       });
-      if(!rows.length) self._checks.appendChild(E('div',{'class':'mk-hint'},_('нет данных')));
+      if(!rows.length) self.fill(self._checks, E('div',{'class':'mk-hint'},[_('нет данных')]));
+      else {
+        // all is well: one line, details on demand. Something is wrong: it is open, worst
+        // first. A list the person folded or unfolded stays that way until the state changes
+        list.sort(function(a,b){ return b[0]-a[0]; });
+        if(self._chkBad!==bad){ self._chkBad=bad; self._chkOpen=bad>0; }
+        var det=E('details',{},[ E('summary',{'class':bad?(worst==='bad'?'mk-down':'mk-warn'):'mk-up'},
+          [ bad ? _('Требуют внимания: ')+bad+_(' из ')+rows.length : _('Все проверки пройдены: ')+rows.length ]) ]
+          .concat(list.map(function(x){ return x[1]; })));
+        if(self._chkOpen) det.setAttribute('open','');
+        det.addEventListener('toggle',function(){ self._chkOpen=det.open; });
+        self.fill(self._checks, det);
+      }
       if(self._badge){
-        var m={ok:['ok',_('● всё работает')],warn:['warn',_('● есть замечания')],
-               bad:['bad',_('● есть проблемы')],na:['',_('● mesh-нода')]}[worst];
+        var m={ok:['ok',_('всё работает')],warn:['warn',_('есть замечания')],
+               bad:['bad',_('есть проблемы')],na:['',_('mesh-нода')]}[worst]||['',''];
         self._badge.className='mk-badge '+m[0]; self._badge.textContent=m[1];
       }
       return worst;
     });
   },
 
+  // Stopped on purpose: probing would only list the missing parts as faults, and the
+  // rows of the previous run would keep saying the tunnels work.
+  paintStopped: function(){
+    if(this._checks) this.fill(this._checks, E('div',{'class':'mk-hint'},[_('Туннель остановлен, трафик идёт напрямую. Проверки появятся после запуска.')]));
+    if(this._tuns) this.fill(this._tuns, E('div',{'class':'mk-hint'},[_('Туннель остановлен.')]));
+    if(this._hero) this._hero.exit.textContent='—';
+    if(this._badge){ this._badge.className='mk-badge bad'; this._badge.textContent=_('остановлено'); }
+  },
+
   loadEvents: function(){
     var self=this; if(!self._events) return Promise.resolve();
     return self.exec(['events','60']).then(function(t){
-      var lines=(t||'').trim().split('\n').filter(function(l){ return l.indexOf('|')>0; }).reverse();
-      var rows=[E('tr',{'class':'tr table-titles'},[
-        E('th',{'class':'th'},_('Время')), E('th',{'class':'th'},_('Источник')), E('th',{'class':'th'},_('Событие'))])];
-      lines.forEach(function(l){
-        var f=l.split('|'), sev=f[1]||'info';
-        rows.push(E('tr',{'class':'tr'},[
-          E('td',{'class':'td t','data-label':_('Время')}, [f[0]||'']),
-          E('td',{'class':'td','data-label':_('Источник')}, [f[2]||'']),
-          E('td',{'class':'td '+(sev==='bad'?'s-bad':(sev==='warn'?'s-warn':'')),'data-label':_('Событие')}, [f[3]||''])
-        ]));
+      var rows=(t||'').trim().split('\n').filter(function(l){ return l.indexOf('|')>0; }).reverse().map(function(l){
+        var f=l.split('|'), cls=f[1]==='bad'?'mk-down':(f[1]==='warn'?'mk-warn':'');   // time|severity|source|text
+        return [ E('span',{'class':'t'},[f[0]||'']), f[2]||'', E('span',{'class':cls},[f.slice(3).join('|')]) ];
       });
-      if(rows.length===1) rows.push(E('tr',{'class':'tr'},[
-        E('td',{'class':'td',colspan:'3',style:'opacity:.6'},_('событий пока нет'))]));
-      self._events.innerHTML='';
-      self._events.appendChild(E('table',{'class':'table mk-ev mk-resp'},rows));
+      self.fill(self._events, self.table([_('Время'),_('Источник'),_('Событие')], rows, _('событий пока нет'),'mk-ev'));
     });
   },
 
@@ -646,40 +708,46 @@ var Base = baseclass.extend({
         self._v.subnets.textContent=s.subnets||'—';
       }
       if(self._hero) self.paintHero(s, svc, xray, tun);
+      // started, stopped or reconnected (here or elsewhere): what the page shows is
+      // about the previous state. A failed request says nothing about the service.
+      if(s.service){
+        var st=connected?'up':(svc?'part':'off'), was=self._state;
+        self._state=st; self._stopped=(st==='off');
+        if(self._stopped){ if(was!==st) self.paintStopped(); }
+        else if(was && was!==st) setTimeout(function(){ self.loadHealth(); self.loadTunnels(); }, 2000);
+      }
       // pages showing the check list let loadHealth own the badge
       if(self._badge && !self._checks){
         self._badge.className='mk-badge '+(connected?'ok':(svc?'warn':'bad'));
-        self._badge.textContent=connected?_('● подключён'):(svc?_('● деградация'):_('● остановлен'));
+        self._badge.textContent=connected?_('подключено'):(svc?_('связь нестабильна'):_('остановлено'));
       }
-      self._setBtn('start', svc); self._setBtn('stop', !svc);
-      self._setBtn('restart', !svc); self._setBtn('test', !connected);
+      self._showBtn('start', !svc); self._showBtn('stop', svc); self._showBtn('restart', svc); self._setBtn('test', !connected);
       self._setBtn('speed', !connected); self._setBtn('ping', !connected);
       return s;
     }).finally(function(){ self._rsP=null; });
   },
 
-  // the overview's hero card, repainted by every 5 s ui-status tick
+  // the overview's state block, repainted by every 5 s ui-status tick
   paintHero: function(s, svc, xray, tun){
     var h=this._hero, ok=svc&&xray&&tun;
     h.state.className='mk-state '+(ok?'mk-up':(svc?'mk-warn':'mk-down'));
-    h.stateTxt.textContent= ok?_('VPN подключён'):(svc?_('Связь нестабильна'):_('VPN остановлен'));
-    h.server.textContent=s.server||'—';
+    h.stateTxt.textContent= ok?_('Подключено'):(svc?_('Связь нестабильна'):_('Остановлено'));
+    // "<label> (<address>:<port>)": the label may carry quota and expiry after '|'
+    var m=String(s.server||'').match(/^(.*?)(?: \(([^()]*)\))?$/)||[];
+    h.server.textContent=this.shortName(m[1])||'—';
+    if(h.addr) h.addr.textContent=m[2]||'—';
     h.subnets.textContent=s.subnets||'—';
-    if(s.rx_rate!=null){ h.rx.textContent=fmtRate(+s.rx_rate); h.tx.textContent=fmtRate(+s.tx_rate); }
+    if(h.rx && s.rx_rate!=null){ h.rx.textContent=fmtRate(+s.rx_rate); h.tx.textContent=fmtRate(+s.tx_rate); }
   },
 
-  // page header: brand, what this page is, module version, live connection badge
-  brandBar: function(subtitle){
-    var ver=this._ver=E('span',{'class':'mk-ver'},'…');   // filled by refreshStatus
+  // page header: brand, what this page is, module version, live connection state
+  brandBar: function(){
+    var ver=this._ver=E('span',{'class':'mk-ver'},['…']);   // filled by refreshStatus
     var self=this;
-    this._badge=E('span',{'class':'mk-badge'},'…');
+    this._badge=E('span',{'class':'mk-badge'},['…']);
     // every page carries the badge, not only those that poll the status
     setTimeout(function(){ self.refreshStatus(); self.checkStale(); }, 0);
-    return E('div',{'class':'mk-head'},[
-      E('h2',{},'meowMieru'),
-      E('span',{'class':'mk-sub'}, subtitle||_('маршрутизация через VPN')),
-      ver, this._badge
-    ]);
+    return E('div',{'class':'mk-head'},[ E('h2',{},['MeowNet']), ver, this._badge ]);
   },
 
   tunName: function(n){ return n==='default' ? _('Основной туннель') : n; },
@@ -687,10 +755,10 @@ var Base = baseclass.extend({
   // "YouTube — видео и YouTube Music" for a list id; unknown ids stay as they are
   listName: function(n){ var i=LIST_INFO[n]; return i ? (i[1] ? i[0]+' — '+i[1] : i[0]) : n; },
 
-  // one card-styled section: title, optional one-line hint, content
+  // one section in the stock style: title, optional description, content
   panel: function(title, hint, children){
-    var kids=[E('h3',{},title)];
-    if(hint) kids.push(E('div',{'class':'mk-hint'},hint));
+    var kids=[E('h3',{},[title])];
+    if(hint) kids.push(E('div',{'class':'cbi-section-descr'},[hint]));
     return E('div',{'class':'cbi-section mk-panel'}, kids.concat(children||[]));
   },
 
